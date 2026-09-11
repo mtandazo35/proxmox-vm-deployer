@@ -1,6 +1,6 @@
 #!/bin/bash
 # ==============================================================================
-# Cloud-Init Proxmox - Instalador Modular V8.6
+# Cloud-Init Proxmox - Instalador Modular V8.7
 # Cambios 8.0: red por MAC fija (OUI Proxmox) en vez de match por driver/nombre
 # Cambios 8.1: set -E + trap EXIT (rollback cubre fallos dentro de funciones),
 # checksum por nombre remoto (Ubuntu nunca se verificaba), validación AUTH_MODE/
@@ -31,6 +31,13 @@
 # silencio (A2), y si la VM no se apagaba en 60s daba un error enganoso (A3).
 # Ademas: DNS leido del snippet, ip6 siempre en ipconfig0, la confirmacion
 # acepta si/yes, y todas las lecturas pasan a 'read -r'.
+# Cambios 8.7: el apt upgrade del primer arranque puede cambiar el kernel (o, como
+# con resolvconf en Debian 13, llevarse sus modulos) y la VM seguia corriendo el
+# viejo: cualquier modulo no cargado aun fallaba (ufw -> 'Could not fetch rule set
+# generation id'). Ahora runcmd detecta el caso y power_state reinicia; el script
+# espera a 'cloud-init status: done' y al reinicio (boot_id nuevo) en vez de dar
+# la VM por lista al primer ping del agente. Y un Ctrl+C durante esa espera ya no
+# destruye la VM.
 # ==============================================================================
 
 set -Eeuo pipefail
@@ -49,7 +56,7 @@ CPU_TYPE="host"; STORAGE_SSD_FLAG=""
 SUCCESS=false; ROLLBACK_EXECUTED=false; LOG_FILE=""; NETWORK_YAML_FILE=""; YAML_FILE=""
 VM_MAC=""; IMG_MIN_GB="2"; PERMIT_ROOT_LOGIN=""
 IPV6_VAL=""
-VERSION="8.6"
+VERSION="8.7"
 SCRIPT_URL="https://raw.githubusercontent.com/mtandazo35/proxmox-vm-deployer/master/deploy-vm.sh"
 MODE="deploy"; TARGET_VMID=""; SELF_UPDATE=1
 
@@ -1059,6 +1066,36 @@ packages:
 EOF
     fi
 
+    # ==================== REINICIO TRAS EL UPGRADE ====================
+    # El apt upgrade del primer arranque puede dejar la VM corriendo un kernel
+    # que ya no coincide con lo que hay en disco:
+    #   - kernel nuevo con otro nombre (ABI distinta) -> hay otro vmlinuz en /boot
+    #   - kernel actualizado EN EL MISMO SITIO (mismo uname -r, nueva revision):
+    #     /lib/modules/<version> se sustituye y el kernel viejo rechaza los modulos
+    #   - modulos borrados (incidente resolvconf, dns 10.55.55.9, 2026-09-10)
+    # En los tres casos cualquier modulo que no estuviera ya cargado falla, p.ej.
+    # nf_tables: `ufw status` -> "Could not fetch rule set generation id".
+    # Este paso va el ULTIMO de runcmd (compartido por las dos ramas; no se usa
+    # write_files porque esa clave ya existe en la rama IPv6 y se duplicaria) y
+    # deja una marca en /run, que es tmpfs y desaparece con el reinicio.
+    # Heredoc citado: el contenido NO se expande aqui; al insertarlo con
+    # ${REBOOT_CHECK} en los heredocs de abajo tampoco se reevalua.
+    local REBOOT_CHECK
+    REBOOT_CHECK=$(cat <<'RCEOF'
+  - |
+    k=$(uname -r); need=0
+    [ -f /var/run/reboot-required ] && need=1
+    [ -d "/lib/modules/$k/kernel" ] || need=1
+    newest=$(ls -1 /boot/vmlinuz-* 2>/dev/null | sed 's|.*/vmlinuz-||' | sort -V | tail -1)
+    [ -n "$newest" ] && [ "$newest" != "$k" ] && need=1
+    if ! grep -qi ubuntu /etc/os-release 2>/dev/null; then
+      v=$(dpkg-query -W -f='${Version}' "linux-image-$k" 2>/dev/null || true)
+      [ -n "$v" ] && ! uname -v | grep -qF "$v" && need=1
+    fi
+    if [ "$need" = 1 ]; then touch /run/deploy-reboot-required; fi
+RCEOF
+)
+
     # ==================== RUNCMD SEGÚN OS ====================
     # Fragmentos IPv6/on-link para el override de netplan (evita que la IPv6
     # y la ruta on-link de un /32 se pierdan en el siguiente reinicio, ya que
@@ -1124,6 +1161,7 @@ runcmd:
     SSHD
     chmod 644 /etc/ssh/sshd_config.d/60-deploy.conf
     sshd -t && systemctl reset-failed ssh && systemctl restart ssh
+${REBOOT_CHECK}
 EOF
     else
         # Igual que en Ubuntu: solo el primer boot. NO instalar resolvconf en
@@ -1153,8 +1191,20 @@ runcmd:
     SSHD
     chmod 644 /etc/ssh/sshd_config.d/60-deploy.conf
     sshd -t && systemctl reset-failed ssh && systemctl restart ssh
+${REBOOT_CHECK}
 EOF
     fi
+
+    # power_state corre al terminar cloud-init (despues de runcmd) y solo si el
+    # chequeo de arriba dejo la marca: VMs sin cambio de kernel no reinician.
+    cat >> "$YAML_FILE" << 'EOF'
+
+power_state:
+  mode: reboot
+  message: deploy-vm - reinicio para cargar el kernel actualizado
+  timeout: 300
+  condition: test -f /run/deploy-reboot-required
+EOF
 
     # Distinguir "PyYAML no instalado" (saltar validación) de "YAML inválido"
     # (abortar) — antes un python3 sin python3-yaml abortaba con falso error.
@@ -1256,6 +1306,18 @@ NETEOF
 
 # FASE 9: DESPLIEGUE CON SISTEMA DE LOGS
 # ==============================================================================
+# Ejecuta un comando dentro de la VM por el guest agent y devuelve su stdout.
+# NUNCA falla (acaba en || true): durante un reinicio el agente no responde y
+# eso es esperable; bajo `set -e` + trap de rollback, un fallo aqui destruiria
+# una VM recien creada.
+guest_sh() {
+    local id="$1" cmd="$2"
+    qm guest exec "$id" --timeout 30 -- /bin/sh -c "$cmd" 2>/dev/null \
+        | python3 -c 'import json,sys
+try: sys.stdout.write(json.load(sys.stdin).get("out-data") or "")
+except Exception: pass' 2>/dev/null || true
+}
+
 deploy_vm() {
     echo -e "\n${YELLOW}==> Desplegando VM ${VMID} en Proxmox...${NC}"
     echo -e "${CYAN}==> Guardando log de ejecución en: ${LOG_FILE}${NC}"
@@ -1372,24 +1434,71 @@ ${IP_CHANGE_NOTE}
         qm start "$VMID"
     } >> "$LOG_FILE" 2>&1
 
-    echo -e "\n${BLUE}==> Esperando a que el Guest Agent responda (cloud-init terminó)...${NC}"
-    # 600s: con package_upgrade=true y un mirror lento, 300s daba falsos
-    # "revisa cloud-init manualmente" en VMs que terminaban bien.
-    local WAIT_MAX=600 WAITED=0
+    # La VM ya existe y arranca: a partir de aqui NADA debe destruirla. Antes
+    # SUCCESS=true iba tras la espera, asi que un Ctrl+C durante los minutos del
+    # primer arranque disparaba el trap INT -> `qm destroy --purge` de una VM sana.
+    SUCCESS=true
+
+    echo -e "\n${BLUE}==> Esperando a que cloud-init termine dentro de la VM...${NC}"
+    echo -e "    (el apt upgrade del primer arranque tarda varios minutos, mas en disco HDD)"
+    # El guest agent se instala en la fase de paquetes, DESPUES del apt upgrade,
+    # asi que su primer ping NO significa que cloud-init haya terminado: faltan
+    # runcmd y el posible reinicio por kernel nuevo. Tres fases:
+    #   1) esperar al agente, 2) 'cloud-init status' = done,
+    #   3) si hubo reinicio, esperar a la VM de vuelta con otro boot_id.
+    # 900s: con package_upgrade y un mirror lento, 600s ya se quedaba justo.
+    local WAIT_MAX=900 WAITED=0 BOOT0="" CI="" REBOOTED=false b="" R=0
     while (( WAITED < WAIT_MAX )); do
         if qm guest cmd "$VMID" ping &>/dev/null; then
-            echo -e "${GREEN}[OK] Guest Agent activo tras ${WAITED}s.${NC}"
+            echo -e "\n  ${GREEN}[OK] Guest Agent activo tras ${WAITED}s.${NC}"
             break
         fi
-        sleep 5
-        WAITED=$((WAITED+5))
-        printf "."
+        sleep 5; WAITED=$((WAITED+5)); printf "."
     done
+
     if (( WAITED >= WAIT_MAX )); then
         echo -e "\n${YELLOW}[AVISO] Guest Agent no respondió en ${WAIT_MAX}s. La VM arrancó pero revisa cloud-init manualmente.${NC}"
-    fi
+    else
+        BOOT0=$(guest_sh "$VMID" 'cat /proc/sys/kernel/random/boot_id')
+        while (( WAITED < WAIT_MAX )); do
+            CI=$(guest_sh "$VMID" 'cloud-init status 2>/dev/null' | awk -F': *' '/^status/ {print $2; exit}')
+            case "$CI" in
+                done|error|degraded*|disabled) break ;;
+            esac
+            # Si la VM ya reinicio, el cloud-init del primer arranque termino.
+            b=$(guest_sh "$VMID" 'cat /proc/sys/kernel/random/boot_id')
+            if [ -n "$b" ] && [ -n "$BOOT0" ] && [ "$b" != "$BOOT0" ]; then
+                REBOOTED=true; CI=done; break
+            fi
+            sleep 5; WAITED=$((WAITED+5)); printf "."
+        done
 
-    SUCCESS=true
+        case "$CI" in
+            done)             echo -e "\n  ${GREEN}[OK] cloud-init terminó tras ${WAITED}s.${NC}" ;;
+            error|degraded*)  echo -e "\n  ${YELLOW}[AVISO] cloud-init terminó con errores (${CI}). Revisa /var/log/cloud-init-output.log en la VM.${NC}" ;;
+            *)                echo -e "\n  ${YELLOW}[AVISO] cloud-init no terminó en ${WAIT_MAX}s (estado: ${CI:-desconocido}).${NC}" ;;
+        esac
+
+        # 3) reinicio por kernel (power_state del user-data). Si el agente ya no
+        #    contesta justo despues del 'done', es que el reinicio esta en curso.
+        if [ "$REBOOTED" = false ] && [ -n "$BOOT0" ]; then
+            if [ -n "$(guest_sh "$VMID" 'test -f /run/deploy-reboot-required && echo y')" ] \
+               || ! qm guest cmd "$VMID" ping &>/dev/null; then
+                echo -e "${BLUE}==> El upgrade cambió el kernel: la VM se reinicia para cargarlo...${NC}"
+                while (( R < 300 )); do
+                    b=$(guest_sh "$VMID" 'cat /proc/sys/kernel/random/boot_id')
+                    if [ -n "$b" ] && [ "$b" != "$BOOT0" ]; then REBOOTED=true; break; fi
+                    sleep 5; R=$((R+5)); printf "."
+                done
+                if [ "$REBOOTED" = false ]; then
+                    echo -e "\n  ${YELLOW}[AVISO] La VM no volvió del reinicio en 300s; revisa la consola (qm terminal ${VMID}).${NC}"
+                fi
+            fi
+        fi
+        if [ "$REBOOTED" = true ]; then
+            echo -e "\n  ${GREEN}[OK] VM reiniciada; kernel en marcha: $(guest_sh "$VMID" 'uname -r')${NC}"
+        fi
+    fi
 
     echo -e "\n${GREEN}╔════════════════════════════════════════════════════╗${NC}"
     echo -e "${GREEN}║ [OK] VM ${VMID} creada y arrancada exitosamente       ║${NC}"

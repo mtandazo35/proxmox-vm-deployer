@@ -40,7 +40,16 @@ case "$1" in
   status)  [ -f "$D/vm-$2.exists" ] && exit 0 || exit 2 ;;
   destroy) rm -f "$D/vm-$2.exists"; exit 0 ;;
   resize)  [ "${QM_FAIL_RESIZE:-0}" = "1" ] && { echo "resize fallo simulado" >&2; exit 1; }; exit 0 ;;
-  guest)   exit 0 ;;
+  # cloud-init status y boot_id: desde la v8.7 el script espera a que
+  # cloud-init termine de verdad; un stub mudo lo dejaria esperando 900 s.
+  guest)
+    case "$*" in
+      *"cloud-init status"*) echo '{"exitcode":0,"exited":1,"out-data":"status: done
+"}' ;;
+      *boot_id*)             echo '{"exitcode":0,"exited":1,"out-data":"11111111-2222-3333-4444-555555555555
+"}' ;;
+    esac
+    exit 0 ;;
   *)       exit 0 ;;
 esac
 EOF
@@ -173,6 +182,9 @@ check "user-data: bootcmd una sola vez por instancia" "cloud-init-per instance d
 check "user-data: sysctl IPv6 estático"              "99-ipv6-static.conf"                         "$U"
 check "user-data: PermitRootLogin yes (modo 3)"      "PermitRootLogin yes"                         "$U"
 checknot "user-data Debian sin override netplan"     "99-cloud-init-override"                      "$U"
+check "user-data: chequeo de kernel al final de runcmd" "deploy-reboot-required"                   "$U"
+check "user-data: power_state condicionado"          "condition: test -f /run/deploy-reboot-required" "$U"
+check "espera a que cloud-init termine (no al 1er ping)" "cloud-init terminó"                        "$D/runA.out"
 check "network-config: match por MAC"                "macaddress: \"bc:24:11"                      "$N"
 check "network-config: IPv6 presente"                "2001:db8::a/64"                              "$N"
 check "network-config: ruta ::/0 vía gw6"            "via: 2001:db8::1"                            "$N"
@@ -228,6 +240,8 @@ check "user-data: chmod 600 del override netplan"    "chmod 600 /etc/netplan/99-
 check "user-data: PermitRootLogin prohibit-password (modo 2)" "PermitRootLogin prohibit-password"  "$U"
 check "user-data: PasswordAuthentication no (modo 2)" "PasswordAuthentication no"                  "$U"
 checknot "user-data: SIN hash de password (modo 2)"  'password: .\$6\$'                            "$U"
+check "user-data Ubuntu: chequeo de kernel"          "deploy-reboot-required"                   "$U"
+check "user-data Ubuntu: power_state condicionado"   "power_state:"                             "$U"
 check "network-config: on-link para /32"             "on-link: true"                               "$N"
 check "qm create con ip .../32"                      "ip=198.51.100.7/32"                          "$D/qm.log"
 checknot "qm create SIN multiqueue (1 core)"         "queues="                                     "$D/qm.log"

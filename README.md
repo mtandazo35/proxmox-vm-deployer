@@ -432,6 +432,41 @@ Descarga ~1 GB de imágenes reales la primera vez (quedan cacheadas en
 
 ---
 
+## v8.7 — reinicio tras el upgrade del primer arranque
+
+El primer arranque hace `apt upgrade` (`package_upgrade: true`) y **nunca
+reiniciaba**. Si el upgrade tocaba el kernel, la VM seguía corriendo el viejo y
+cualquier módulo que no estuviera ya cargado fallaba. Por ejemplo `nf_tables`:
+
+```
+# ufw status
+ERROR: problem running iptables: iptables v1.8.11 (nf_tables):
+Could not fetch rule set generation id: Invalid argument
+```
+
+Tres formas de llegar ahí, todas detectadas:
+
+| Caso | Cómo se detecta |
+|---|---|
+| Kernel nuevo con otra ABI | hay un `vmlinuz` más nuevo en `/boot` que `uname -r` |
+| Kernel actualizado **en el mismo sitio** (mismo `uname -r`, nueva revisión) | `uname -v` no contiene la versión del paquete `linux-image-$(uname -r)` |
+| Módulos borrados (incidente `resolvconf`, ver `b691dc3`) | no existe `/lib/modules/$(uname -r)/kernel` |
+| Ubuntu | además `/var/run/reboot-required` |
+
+El chequeo va como **último paso de `runcmd`** y deja una marca en `/run` (tmpfs,
+desaparece con el reinicio). `power_state` reinicia al final de cloud-init solo si
+existe la marca: las VMs sin cambio de kernel no reinician. No se usa
+`write_files` porque esa clave ya existe en la rama IPv6 y se duplicaría.
+
+**La espera también cambia.** El guest agent se instala en la fase de paquetes,
+*después* del upgrade, así que su primer ping no significa que cloud-init haya
+terminado. Ahora se espera en tres fases: agente → `cloud-init status: done` →
+si hubo reinicio, la VM de vuelta con otro `boot_id`. Límite 900 s.
+
+Y `SUCCESS=true` se marca **antes** de esa espera: hasta ahora un Ctrl+C durante
+los minutos del primer arranque disparaba el trap `INT` y hacía
+`qm destroy --purge` de una VM que estaba bien.
+
 ## v8.6 — correcciones de la auditoría
 
 `AUDITORIA-v8.5.md` recoge 12 hallazgos. Los tres de severidad alta estaban en
