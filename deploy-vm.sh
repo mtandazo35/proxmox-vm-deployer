@@ -1056,7 +1056,6 @@ packages:
   - qemu-guest-agent
   - curl
   - htop
-  - resolvconf
 EOF
     fi
 
@@ -1127,8 +1126,10 @@ runcmd:
     sshd -t && systemctl reset-failed ssh && systemctl restart ssh
 EOF
     else
-        # Igual que en Ubuntu: solo el primer boot (en Debian resolvconf
-        # gestiona /etc/resolv.conf después del deploy).
+        # Igual que en Ubuntu: solo el primer boot. NO instalar resolvconf en
+        # Debian 13 cloud: entra en conflicto con systemd-resolved y apt -y
+        # elimina en cadena udev, initramfs-tools, netplan y el KERNEL
+        # (incidente dns 10.55.55.9, 2026-09-10). /etc/resolv.conf se escribe a mano.
         cat >> "$YAML_FILE" << EOF
 
 bootcmd:
@@ -1142,9 +1143,6 @@ runcmd:
   - |
     rm -f /etc/resolv.conf
     for ns in ${DNS_SERVERS}; do echo "nameserver \$ns" >> /etc/resolv.conf; done
-  - mkdir -p /etc/resolvconf/resolv.conf.d
-  - cp /etc/resolv.conf /etc/resolvconf/resolv.conf.d/head
-  - resolvconf -u 2>/dev/null || true
   - |
     install -d -m 0755 /etc/ssh/sshd_config.d /run/sshd
     chmod 0755 /run/sshd

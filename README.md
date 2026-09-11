@@ -84,7 +84,7 @@ El asistente (`deploy-vm.sh`) recorre estas fases:
     - `user-data-<VMID>.yaml`: hostname/FQDN `.internal`, timezone
       `America/Guayaquil`, growpart, auth según el modo, sysctl IPv6 estático
       (`accept_ra=0`) si aplica, `package_update/upgrade`, paquetes
-      (`qemu-guest-agent`, `curl`, `htop`, y `resolvconf` en Debian), DNS
+      (`qemu-guest-agent`, `curl`, `htop`), DNS
       temporal por `bootcmd` (envuelto en `cloud-init-per instance`: corre
       **solo el primer boot**), y `runcmd` que configura DNS definitivo,
       sshd (`/etc/ssh/sshd_config.d/60-deploy.conf`, aplicado solo si
