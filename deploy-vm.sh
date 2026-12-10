@@ -51,6 +51,10 @@
 # --cambiar-ip ya no deja volver la IP vieja: el user-data de Ubuntu escribia un override de
 # netplan con la IP del despliegue y, al re-ejecutarse cloud-init, lo reescribia. Ahora se
 # quita ese elemento del runcmd y se borra el fichero viejo; ademas avisa de que re-aprovisiona.
+# Habilitar 'snippets' en el storage (pvesm set) y crear su directorio ya no ocurre al elegirlo
+# sino tras confirmar el despliegue (apply_snippet_storage): cancelar no deja cambiada la config
+# del nodo. Y la espera del reinicio por kernel ya no avisa «no volvio» si el agente solo fallo
+# un momento: sin marca /run/deploy-reboot-required y con el mismo boot_id no hay reinicio.
 # ==============================================================================
 
 set -Eeuo pipefail
@@ -59,7 +63,7 @@ set -Eeuo pipefail
 GREEN='\033[0;32m'; YELLOW='\033[1;33m'; RED='\033[0;31m'; BLUE='\033[0;34m'; CYAN='\033[0;36m'; NC='\033[0m'
 
 IMAGE_URL=""; IMAGE_RELPATH=""; IMAGE_NAME=""; FILE_PATH=""; CHECKSUM_URL=""; CHECKSUM_ALGO=""
-STORAGE_IMG=""; STORAGE_SNIP=""; SNIPPET_FULL_PATH=""
+STORAGE_IMG=""; STORAGE_SNIP=""; SNIPPET_FULL_PATH=""; SNIP_NEW_CONTENT=""
 VMID=""; NOMBRE=""; RAM=""; CPU=""; DISK=""
 AUTH_MODE=""; ROOT_PASS_HASH=""; SSH_PWAUTH="false"; SSHD_PASSWORD_AUTH="no"; SSH_KEYS=()
 BRIDGE=""; VLAN_TAG=""; IPV4_VAL=""; IPV4_CIDR=""; GW_IPV4=""
@@ -728,13 +732,17 @@ ask_snippet_storage() {
     # es el TIPO, no el content). Solo se AÑADE "snippets" si falta — jamás se
     # reconstruye la lista, para no borrar tipos existentes (iso, vztmpl,
     # backup, import de PVE 8.2+, etc.) de la config del nodo.
+    # Aqui solo se CALCULA el content nuevo (SNIP_NEW_CONTENT): el 'pvesm set' y el
+    # mkdir se hacen en apply_snippet_storage(), despues de confirm_deployment, para
+    # que cancelar no deje cambiada la config del storage del nodo.
+    SNIP_NEW_CONTENT=""
     CURRENT_CONTENT=$(pvesh get "/storage/${STORAGE_SNIP}" --output-format json 2>/dev/null \
         | python3 -c 'import json,sys;print(json.load(sys.stdin).get("content",""))' 2>/dev/null || true)
 
     if [ -n "$CURRENT_CONTENT" ]; then
         if [[ ",${CURRENT_CONTENT}," != *",snippets,"* ]]; then
-            echo -e "${CYAN}==> Habilitando snippets en $STORAGE_SNIP (preservando: ${CURRENT_CONTENT})...${NC}"
-            pvesm set "$STORAGE_SNIP" --content "${CURRENT_CONTENT},snippets" || true
+            SNIP_NEW_CONTENT="${CURRENT_CONTENT},snippets"
+            echo -e "${CYAN}==> Se habilitarán los snippets en $STORAGE_SNIP al confirmar el despliegue (preservando: ${CURRENT_CONTENT}).${NC}"
         fi
     else
         # No se pudo leer el content: NO tocar la config del storage.
@@ -747,7 +755,17 @@ ask_snippet_storage() {
     [ -z "$SNIP_BASE" ] && SNIP_BASE=$(awk "/^dir: ${STORAGE_SNIP}\$/{f=1;next} f&&/^\\s*path /{print \$2;exit}" /etc/pve/storage.cfg 2>/dev/null)
     [ -z "$SNIP_BASE" ] && SNIP_BASE="/var/lib/vz"
     SNIPPET_FULL_PATH="${SNIP_BASE}/snippets"
+}
+
+# Aplica en el nodo lo que ask_snippet_storage solo calculo: habilitar 'snippets' en
+# el storage (si faltaba) y crear el directorio. Se llama tras confirm_deployment.
+apply_snippet_storage() {
+    if [ -n "$SNIP_NEW_CONTENT" ]; then
+        echo -e "${CYAN}==> Habilitando snippets en $STORAGE_SNIP (content: ${SNIP_NEW_CONTENT})...${NC}"
+        pvesm set "$STORAGE_SNIP" --content "$SNIP_NEW_CONTENT" || true
+    fi
     mkdir -p "$SNIPPET_FULL_PATH"
+    return 0
 }
 # ==============================================================================
 # FASE 4: DIMENSIONAMIENTO E IDENTIDAD
@@ -947,10 +965,10 @@ ask_network() {
 
     echo -e "\n${BLUE}==> IPv6 (Opcional - Enter para omitir)${NC}"
     while true; do
-        read -r -p "IPv6/prefijo (ej. 2803:c310:ff10::a/64): " IPV6_VAL
+        read -r -p "IPv6/prefijo (ej. 2001:db8::a/64): " IPV6_VAL
         [[ -z "$IPV6_VAL" ]] && break
         valid_ipv6_cidr "$IPV6_VAL" && break
-        echo -e "${RED}[ERROR] IPv6/prefijo inválido (formato esperado dirección/prefijo, ej. 2803:c310:ff10::a/64)${NC}"
+        echo -e "${RED}[ERROR] IPv6/prefijo inválido (formato esperado dirección/prefijo, ej. 2001:db8::a/64)${NC}"
     done
     if [[ -n "$IPV6_VAL" ]]; then
         while true; do
@@ -1131,7 +1149,7 @@ EOF
     #   - kernel nuevo con otro nombre (ABI distinta) -> hay otro vmlinuz en /boot
     #   - kernel actualizado EN EL MISMO SITIO (mismo uname -r, nueva revision):
     #     /lib/modules/<version> se sustituye y el kernel viejo rechaza los modulos
-    #   - modulos borrados (incidente resolvconf, dns 10.55.55.9, 2026-09-10)
+    #   - modulos borrados (incidente resolvconf en una VM Debian 13 en produccion, 2026-09-10)
     # En los tres casos cualquier modulo que no estuviera ya cargado falla, p.ej.
     # nf_tables: `ufw status` -> "Could not fetch rule set generation id".
     # Este paso va el ULTIMO de runcmd (compartido por las dos ramas; no se usa
@@ -1229,7 +1247,7 @@ EOF
         # Igual que en Ubuntu: solo el primer boot. NO instalar resolvconf en
         # Debian 13 cloud: entra en conflicto con systemd-resolved y apt -y
         # elimina en cadena udev, initramfs-tools, netplan y el KERNEL
-        # (incidente dns 10.55.55.9, 2026-09-10). /etc/resolv.conf se escribe a mano.
+        # (incidente en una VM Debian 13 en produccion, 2026-09-10). /etc/resolv.conf se escribe a mano.
         cat >> "$YAML_FILE" << EOF
 
 bootcmd:
@@ -1512,7 +1530,7 @@ ${IP_CHANGE_NOTE}
     #   1) esperar al agente, 2) 'cloud-init status' = done,
     #   3) si hubo reinicio, esperar a la VM de vuelta con otro boot_id.
     # 900s: con package_upgrade y un mirror lento, 600s ya se quedaba justo.
-    local WAIT_MAX=900 WAITED=0 BOOT0="" CI="" REBOOTED=false b="" R=0
+    local WAIT_MAX=900 WAITED=0 BOOT0="" CI="" REBOOTED=false b="" R=0 MARCA="" NO_REBOOT=false
     while (( WAITED < WAIT_MAX )); do
         if qm guest cmd "$VMID" ping &>/dev/null; then
             echo -e "\n  ${GREEN}[OK] Guest Agent activo tras ${WAITED}s.${NC}"
@@ -1546,16 +1564,29 @@ ${IP_CHANGE_NOTE}
 
         # 3) reinicio por kernel (power_state del user-data). Si el agente ya no
         #    contesta justo despues del 'done', es que el reinicio esta en curso.
+        #    Pero un fallo momentaneo del agente tambien lo aparenta: por eso, si
+        #    el agente contesta con el MISMO boot_id y no hay marca de reinicio, no
+        #    hay reinicio en curso y se sale sin esperar los 300s ni avisar.
         if [ "$REBOOTED" = false ] && [ -n "$BOOT0" ]; then
-            if [ -n "$(guest_sh "$VMID" 'test -f /run/deploy-reboot-required && echo y')" ] \
-               || ! qm guest cmd "$VMID" ping &>/dev/null; then
-                echo -e "${BLUE}==> El upgrade cambió el kernel: la VM se reinicia para cargarlo...${NC}"
+            MARCA=$(guest_sh "$VMID" 'test -f /run/deploy-reboot-required && echo y')
+            if [ -n "$MARCA" ] || ! qm guest cmd "$VMID" ping &>/dev/null; then
+                if [ -n "$MARCA" ]; then
+                    echo -e "${BLUE}==> El upgrade cambió el kernel: la VM se reinicia para cargarlo...${NC}"
+                else
+                    echo -e "${BLUE}==> El agente no responde: se comprueba si la VM se está reiniciando...${NC}"
+                fi
                 while (( R < 300 )); do
                     b=$(guest_sh "$VMID" 'cat /proc/sys/kernel/random/boot_id')
                     if [ -n "$b" ] && [ "$b" != "$BOOT0" ]; then REBOOTED=true; break; fi
+                    if [ -n "$b" ] && [ "$b" = "$BOOT0" ]; then
+                        # El agente contesta y sigue el mismo arranque: sin marca no hay reinicio.
+                        if [ -z "$(guest_sh "$VMID" 'test -f /run/deploy-reboot-required && echo y')" ]; then
+                            NO_REBOOT=true; break
+                        fi
+                    fi
                     sleep 5; R=$((R+5)); printf "."
                 done
-                if [ "$REBOOTED" = false ]; then
+                if [ "$REBOOTED" = false ] && [ "$NO_REBOOT" = false ]; then
                     echo -e "\n  ${YELLOW}[AVISO] La VM no volvió del reinicio en 300s; revisa la consola (qm terminal ${VMID}).${NC}"
                 fi
             fi
@@ -1989,6 +2020,7 @@ case "$MODE" in
             exit 1
         fi
         SNIPPETS_OURS=true
+        apply_snippet_storage
         generate_yaml
         generate_network_yaml
         deploy_vm

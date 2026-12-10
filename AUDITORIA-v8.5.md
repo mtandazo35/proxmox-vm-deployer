@@ -14,7 +14,7 @@ e2b194afa71924fa7ce54fc70eef68e34337a47a2913da9c34b28e00c28fc71c  tests/test-ima
 
 `shellcheck` no estaba disponible en el entorno de auditoría; el análisis es manual
 más comprobaciones dinámicas ejecutadas contra un nodo Proxmox real
-(**CAFANET**, PVE 9.2.11, Debian 13.6).
+de produccion (PVE 9.2.11, Debian 13.6).
 
 ---
 
@@ -50,7 +50,7 @@ Se verificaron y quedaron limpias:
    son predicados usados dentro de `if`, donde `set -e` no aplica.
 
 2. **`tar` restaura sobre `/etc/pve` (pmxcfs).** Es la premisa del rollback de
-   `--cambiar-ip` y no era obvia, al ser un FUSE. Probado en CAFANET: extrae sin
+   `--cambiar-ip` y no era obvia, al ser un FUSE. Probado en el nodo de pruebas: extrae sin
    error y el md5 del `.conf` coincide.
 
 3. **El rollback de `--cambiar-ip` no destruye la VM.** Probado con VMID

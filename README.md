@@ -55,6 +55,8 @@ El asistente (`deploy-vm.sh`) recorre estas fases:
 4. **Storage de snippets** — elige el primer storage tipo `dir/nfs/cifs/cephfs`
    y, si no tiene `snippets` habilitado, lo **añade preservando el content
    existente** (leído de la API — jamás se reconstruye la lista, ver v8.1).
+   El cambio se aplica **tras confirmar el despliegue**, no al elegir el storage:
+   si cancelas, la config del nodo queda intacta.
 5. **VMID y nombre** — propone el siguiente ID libre (`/cluster/nextid`) y
    verifica que el elegido no exista **en todo el cluster** (VMs y CTs de
    cualquier nodo, vía `/cluster/resources`). El nombre se valida como
