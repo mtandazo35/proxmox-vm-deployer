@@ -1,6 +1,6 @@
 #!/bin/bash
 # ==============================================================================
-# Cloud-Init Proxmox - Instalador Modular V8.9
+# Cloud-Init Proxmox - Instalador Modular V8.10
 # Cambios 8.0: red por MAC fija (OUI Proxmox) en vez de match por driver/nombre
 # Cambios 8.1: set -E + trap EXIT (rollback cubre fallos dentro de funciones),
 # checksum por nombre remoto (Ubuntu nunca se verificaba), validación AUTH_MODE/
@@ -60,6 +60,11 @@
 # asi que update-locale salia con 255 y el modulo 'locale' de cloud-init quedaba en error:
 # la VM salia perfecta pero la comprobacion de 'cloud-init status' (v8.7) avisaba de fallo.
 # El defecto venia del primer commit y lo destapo la comprobacion, no la introdujo.
+# Cambios 8.10: la lista de bridges sale de la API de Proxmox (Linux, OVS y vnets SDN,
+# con estado, tipo, IP y comentario). Antes solo se veian los vmbrN en estado UP: un
+# bridge interno sin enlace (sin puertos con link o sin VMs encendidas) desaparecia.
+# Una vnet SDN no pregunta VLAN. Resumen y preguntas con formato uniforme (DNS y
+# acceso en el resumen; sin "[OK]" en la pregunta de confirmacion).
 # ==============================================================================
 
 set -Eeuo pipefail
@@ -82,7 +87,7 @@ SUCCESS=false; ROLLBACK_EXECUTED=false; LOG_FILE=""; NETWORK_YAML_FILE=""; YAML_
 VM_CREATED=false; SNIPPETS_OURS=false
 VM_MAC=""; IMG_MIN_GB="2"; PERMIT_ROOT_LOGIN=""
 IPV6_VAL=""
-VERSION="8.9"
+VERSION="8.10"
 # Los nodos leen la rama 'estable'; master queda para desarrollo. Publicar una
 # version = fusionarla en 'estable' (git push origin <commit>:estable).
 SCRIPT_URL="https://raw.githubusercontent.com/mtandazo35/proxmox-vm-deployer/estable/deploy-vm.sh"
@@ -420,7 +425,7 @@ select_os_and_download() {
     echo -e "${GREEN}╔════════════════════════════════════════════════════╗${NC}"
     echo -e "${GREEN}║    Cloud-Init Proxmox - Despliegue Automatizado    ║${NC}"
     echo -e "${GREEN}╚════════════════════════════════════════════════════╝${NC}"
-    echo -e "\n${BLUE}==> Selecciona el Sistema Operativo Base:${NC}"
+    echo -e "\n${BLUE}==> Sistema operativo${NC}"
     echo "  1) Debian 12 (Bookworm)"
     echo "  2) Debian 13 (Trixie)"
     echo "  3) Ubuntu 20.04 LTS (Focal Fossa)"
@@ -776,7 +781,7 @@ apply_snippet_storage() {
 # FASE 4: DIMENSIONAMIENTO E IDENTIDAD
 # ==============================================================================
 ask_vmid_and_name() {
-    echo -e "\n${BLUE}==> Identificación de la Máquina Virtual${NC}"
+    echo -e "\n${BLUE}==> Identificación de la VM${NC}"
     while true; do
         PROXIMO_ID=$(pvesh get /cluster/nextid 2>/dev/null || echo "100")
         read -r -p "ID VM [$PROXIMO_ID]: " INPUT_VMID
@@ -809,7 +814,7 @@ ask_vmid_and_name() {
 }
 
 ask_resources() {
-    echo -e "\n${BLUE}==> Recursos de Hardware${NC}"
+    echo -e "\n${BLUE}==> Recursos${NC}"
     
     while true; do
         read -r -p "RAM MB [2048]: " RAM; RAM=${RAM:-2048}
@@ -843,10 +848,10 @@ ask_resources() {
 # FASE 5: AUTENTICACIÓN
 # ==============================================================================
 ask_auth_mode() {
-    echo -e "\n${BLUE}==> Autenticación:${NC}"
-    echo "1) Solo root + contraseña"
-    echo "2) Solo clave SSH"
-    echo "3) SSH + contraseña root (recomendado)"
+    echo -e "\n${BLUE}==> Autenticación${NC}"
+    echo "  1) Solo root + contraseña"
+    echo "  2) Solo clave SSH"
+    echo "  3) SSH + contraseña root (recomendado)"
     # Validar: un typo aquí (ej. "4") dejaba una VM SIN password y SIN claves
     # — completamente inaccesible, incluso por consola serial.
     while true; do
@@ -913,62 +918,171 @@ ask_auth_mode() {
 # ==============================================================================
 # FASE 6: RED
 # ==============================================================================
-ask_network() {
-    echo -e "\n${BLUE}==> Configuración de Red${NC}"
+# Lista los bridges del nodo, uno por línea y separados por tabulador:
+#   nombre  estado  tipo  ip-del-nodo  comentario  clase(bridge|vnet)
+# Los campos vacíos van como "-" (read con IFS=tab junta tabuladores seguidos).
+# Fuente principal: la API de Proxmox (Linux bridge, OVS y vnets SDN, con su
+# comentario de la GUI). Antes se leía `ip link` y se descartaba todo bridge en
+# estado DOWN: un bridge interno sin puertos con enlace (o sin VMs encendidas)
+# está DOWN y desaparecía de la lista. Ahora se muestra con su estado.
+# Se omiten los que aún no existen en el kernel (cambio de red sin aplicar):
+# una VM sobre ellos no arrancaría.
+list_bridges() {
+    local br_json vnet_json filas=""
+    br_json=$(pvesh get /nodes/localhost/network --type any_bridge --output-format json 2>/dev/null) || br_json=""
+    vnet_json=$(pvesh get /cluster/sdn/vnets --output-format json 2>/dev/null) || vnet_json=""
+    if command -v python3 >/dev/null 2>&1; then
+        filas=$(BR_JSON="$br_json" VNET_JSON="$vnet_json" SYS_NET="${SYS_NET:-/sys/class/net}" python3 -c '
+import json, os, re, sys
+sysnet = os.environ["SYS_NET"]
+def leer(n, f):
+    try:
+        with open(os.path.join(sysnet, n, f)) as h:
+            return h.read().strip()
+    except OSError:
+        return None
+def estado(n):
+    oper = leer(n, "operstate")
+    if oper is None:
+        return None
+    try:
+        arriba = int(leer(n, "flags") or "0x1", 16) & 1
+    except ValueError:
+        arriba = 1
+    if not arriba:
+        return "apagado"
+    return "activo" if oper in ("up", "unknown") else "sin enlace"
+def limpio(t):
+    return " ".join(str(t or "").split()) or "-"
+def lista(var):
+    try:
+        d = json.loads(os.environ.get(var) or "[]")
+    except ValueError:
+        return []
+    return d if isinstance(d, list) else []
+filas = {}
+for b in lista("BR_JSON"):
+    n = str(b.get("iface") or "")
+    e = estado(n) if n else None
+    if not e:
+        continue
+    t = b.get("type")
+    if t == "OVSBridge":
+        tipo = "OVS"
+    elif t == "vnet":
+        tipo = "SDN"
+    elif str(b.get("bridge_vlan_aware", "")) == "1":
+        tipo = "Linux VLAN"
+    else:
+        tipo = "Linux"
+    filas[n] = (n, e, tipo, limpio(b.get("cidr")), limpio(b.get("comments")),
+                "vnet" if t == "vnet" else "bridge")
+for v in lista("VNET_JSON"):
+    n = str(v.get("vnet") or "")
+    e = estado(n) if n else None
+    if not e:
+        continue
+    nota = "zona " + str(v.get("zone") or "?")
+    if v.get("alias"):
+        nota += " - " + limpio(v.get("alias"))
+    filas[n] = (n, e, "SDN", "-", nota, "vnet")
+orden = lambda n: [int(x) if x.isdigit() else x for x in re.split(r"(\d+)", n)]
+for n in sorted(filas, key=orden):
+    print("\t".join(filas[n]))
+' 2>/dev/null) || filas=""
+    fi
+    if [ -z "$filas" ]; then
+        # Respaldo sin API: bridges vmbrN del kernel (fuera docker0, fwbr* y los
+        # vmbrXvY del tagging VLAN), también los que no tienen enlace.
+        filas=$(ip -br link show type bridge 2>/dev/null | awk '$1 ~ /^vmbr[0-9]+$/ {
+            e = ($NF ~ /[<,]UP[,>]/) ? (($2 == "DOWN") ? "sin enlace" : "activo") : "apagado"
+            printf "%s\t%s\tLinux\t-\t-\tbridge\n", $1, e }')
+    fi
+    [ -n "$filas" ] && printf '%s\n' "$filas"
+    return 0
+}
 
-    # Solo bridges de Proxmox (vmbrN): excluye docker0, fwbr*, y los
-    # sub-bridges vmbrXvY que crea el tagging VLAN en bridges legacy.
-    mapfile -t BRIDGES < <(ip -br link show type bridge 2>/dev/null | awk '$1 ~ /^vmbr[0-9]+$/ && $2!="DOWN" {print $1}')
-    [ ${#BRIDGES[@]} -eq 0 ] && { echo -e "${RED}[ERROR] No hay bridges principales activos (ej. vmbr0)${NC}"; exit 1; }
+ask_network() {
+    echo -e "\n${BLUE}==> Red${NC}"
+
+    local n e t ip c k i def_idx=1 col_e
+    BRIDGES=(); BR_ESTADO=(); BR_TIPO=(); BR_IP=(); BR_NOTA=(); BR_CLASE=()
+    while IFS=$'\t' read -r n e t ip c k; do
+        [ -n "$n" ] || continue
+        BRIDGES+=("$n"); BR_ESTADO+=("$e"); BR_TIPO+=("$t")
+        BR_IP+=("$ip"); BR_NOTA+=("$c"); BR_CLASE+=("$k")
+    done < <(list_bridges)
+    if [ ${#BRIDGES[@]} -eq 0 ]; then
+        echo -e "${RED}[ERROR] No se encontró ningún bridge en este nodo (créalo en Nodo > Sistema > Red).${NC}"
+        exit 1
+    fi
+
+    printf "  ${CYAN}%-4s %-10s %-11s %-11s %-18s %s${NC}\n" "#" "Bridge" "Estado" "Tipo" "IP del nodo" "Comentario"
+    for i in "${!BRIDGES[@]}"; do
+        [ "${BRIDGES[$i]}" = "vmbr0" ] && def_idx=$((i+1))
+        printf -v col_e "%-11s" "${BR_ESTADO[$i]}"
+        case "${BR_ESTADO[$i]}" in
+            activo)  col_e="${GREEN}${col_e}${NC}" ;;
+            apagado) col_e="${RED}${col_e}${NC}" ;;
+            *)       col_e="${YELLOW}${col_e}${NC}" ;;
+        esac
+        c="${BR_NOTA[$i]}"; [ "$c" = "-" ] && c=""
+        printf "  %-4s %-10s %b %-11s %-18s %s\n" "$((i+1)))" "${BRIDGES[$i]}" "$col_e" \
+            "${BR_TIPO[$i]}" "${BR_IP[$i]}" "$c"
+    done
 
     if [ ${#BRIDGES[@]} -eq 1 ]; then
-        BRIDGE="${BRIDGES[0]}"
-        echo -e "  [OK] Bridge único detectado y seleccionado: ${CYAN}${BRIDGE}${NC}"
+        i=0
+        echo -e "  ${GREEN}[OK] Bridge único detectado: ${CYAN}${BRIDGES[0]}${NC}"
     else
-    for i in "${!BRIDGES[@]}"; do
-        BR_NAME="${BRIDGES[$i]}"
-        BR_COMMENT=$( (ip link show "$BR_NAME" 2>/dev/null | grep -oP "alias \K.*" || true) 2>/dev/null )
-        [ -z "$BR_COMMENT" ] && BR_COMMENT=$( (grep -A1 "iface $BR_NAME" /etc/network/interfaces 2>/dev/null | grep "^#" | sed "s/^#//" | head -1) 2>/dev/null || true )
-        [ -n "$BR_COMMENT" ] && echo "  $((i+1))) ${BR_NAME} (${BR_COMMENT})" || echo "  $((i+1))) ${BR_NAME}"
-    done
         while true; do
-            read -r -p "Selecciona Bridge [1]: " BR_IDX
-            BR_IDX=${BR_IDX:-1}
+            read -r -p "Bridge [${def_idx}]: " BR_IDX
+            BR_IDX=${BR_IDX:-$def_idx}
             if [[ "$BR_IDX" =~ ^[0-9]+$ ]] && (( BR_IDX >= 1 && BR_IDX <= ${#BRIDGES[@]} )); then
-                BRIDGE="${BRIDGES[$((BR_IDX-1))]}"
+                i=$((BR_IDX-1))
                 break
-            else
-                echo -e "${RED}[ERROR] Índice inválido. Por favor selecciona un número del 1 al ${#BRIDGES[@]}.${NC}"
             fi
+            echo -e "${RED}[ERROR] Elige un número del 1 al ${#BRIDGES[@]}.${NC}"
+        done
+    fi
+    BRIDGE="${BRIDGES[$i]}"
+    case "${BR_ESTADO[$i]}" in
+        apagado)      echo -e "  ${YELLOW}[AVISO] ${BRIDGE} está apagado: la VM no tendrá red hasta que lo levantes (ifup ${BRIDGE}).${NC}" ;;
+        "sin enlace") echo -e "  ${YELLOW}[AVISO] ${BRIDGE} no tiene enlace ahora (ningún puerto con link ni VM encendida). Si debía tener salida, revisa sus puertos.${NC}" ;;
+    esac
+
+    if [ "${BR_CLASE[$i]}" = "vnet" ]; then
+        # En una vnet SDN la VLAN la pone la zona; un tag en la NIC sobra o choca.
+        echo -e "  ${CYAN}[INFO] ${BRIDGE} es una vnet SDN: la VLAN la define la zona, no se pregunta.${NC}"
+    else
+        while true; do
+            read -r -p "VLAN (1-4094, Enter = sin VLAN): " VLAN_INPUT
+            [[ -z "$VLAN_INPUT" ]] && break
+            if [[ "$VLAN_INPUT" =~ ^[0-9]+$ ]] && (( VLAN_INPUT >= 1 && VLAN_INPUT <= 4094 )); then
+                VLAN_TAG=",tag=${VLAN_INPUT}"
+                break
+            fi
+            echo -e "${RED}[ERROR] VLAN inválida (debe ser entre 1 y 4094)${NC}"
         done
     fi
 
+    echo -e "\n${BLUE}==> IPv4${NC}"
     while true; do
-        read -r -p "VLAN ID (Enter para omitir, sin VLAN): " VLAN_INPUT
-        [[ -z "$VLAN_INPUT" ]] && break
-        if [[ "$VLAN_INPUT" =~ ^[0-9]+$ ]] && (( VLAN_INPUT >= 1 && VLAN_INPUT <= 4094 )); then
-            VLAN_TAG=",tag=${VLAN_INPUT}"
-            break
-        fi
-        echo -e "${RED}[ERROR] VLAN inválida (debe ser entre 1 y 4094)${NC}"
-    done
-
-    while true; do
-        read -r -p "IPv4 (ej. 192.168.1.100): " IPV4_VAL
+        read -r -p "IP de la VM (ej. 192.0.2.10): " IPV4_VAL
         if valid_ipv4 "$IPV4_VAL"; then break; else echo -e "${RED}[ERROR] IPv4 inválida${NC}"; fi
     done
 
     while true; do
-        read -r -p "CIDR [24]: " IPV4_CIDR; IPV4_CIDR=${IPV4_CIDR:-24}
+        read -r -p "Máscara CIDR [24]: " IPV4_CIDR; IPV4_CIDR=${IPV4_CIDR:-24}
         if valid_cidr "$IPV4_CIDR"; then break; else echo -e "${RED}[ERROR] CIDR inválido${NC}"; fi
     done
 
     while true; do
-        read -r -p "Gateway IPv4: " GW_IPV4
+        read -r -p "Gateway: " GW_IPV4
         if valid_ipv4 "$GW_IPV4"; then break; else echo -e "${RED}[ERROR] Gateway IPv4 inválido${NC}"; fi
     done
 
-    echo -e "\n${BLUE}==> IPv6 (Opcional - Enter para omitir)${NC}"
+    echo -e "\n${BLUE}==> IPv6 (opcional, Enter para omitir)${NC}"
     while true; do
         read -r -p "IPv6/prefijo (ej. 2001:db8::a/64): " IPV6_VAL
         [[ -z "$IPV6_VAL" ]] && break
@@ -1028,15 +1142,28 @@ confirm_deployment() {
     echo -e "\n${CYAN}╔════════════════════════════════════════════════════╗${NC}"
     echo -e "${CYAN}║                    RESUMEN VM                      ║${NC}"
     echo -e "${CYAN}╚════════════════════════════════════════════════════╝${NC}"
-    echo -e "OS Base  : ${IMAGE_NAME}"
-    echo -e "VMID     : ${VMID} (${NOMBRE})"
-    echo -e "Storage  : ${STORAGE_IMG} (${DISK} GB)"
-    echo -e "Red      : ${BRIDGE}${VLAN_TAG:-}"
-    echo -e "IPv4     : ${IPV4_VAL}/${IPV4_CIDR} → gw ${GW_IPV4}"
-    [ "$IPV6_CONFIGURED" = true ] && echo -e "IPv6     : ${IPV6_VAL} → gw ${GW_IPV6}"
-    echo -e "Hardware : ${RAM} MB RAM / ${CPU} Cores (cpu=${CPU_TYPE}${STORAGE_SSD_FLAG:+, ssd=1})"
+    local acceso red
+    case "$AUTH_MODE" in
+        1) acceso="contraseña root" ;;
+        2) acceso="solo clave SSH (${#SSH_KEYS[@]})" ;;
+        *) acceso="contraseña root + clave SSH (${#SSH_KEYS[@]})" ;;
+    esac
+    red="${BRIDGE}"
+    [ -n "${VLAN_TAG:-}" ] && red="${BRIDGE} · VLAN ${VLAN_TAG#,tag=}"
+    fila() { printf "  ${CYAN}%-10s${NC} %s\n" "$1" "$2"; }
+    fila "Sistema"  "${OS_PRETTY:-$OS_TYPE}"
+    fila "Imagen"   "${IMAGE_NAME}"
+    fila "VM"       "${VMID} · ${NOMBRE}"
+    fila "Recursos" "${RAM} MB RAM · ${CPU} cores · cpu=${CPU_TYPE}"
+    fila "Disco"    "${DISK} GB en ${STORAGE_IMG}${STORAGE_SSD_FLAG:+ (ssd=1)}"
+    fila "Red"      "$red"
+    fila "IPv4"     "${IPV4_VAL}/${IPV4_CIDR} · gw ${GW_IPV4}"
+    [ "$IPV6_CONFIGURED" = true ] && fila "IPv6" "${IPV6_VAL} · gw ${GW_IPV6}"
+    fila "DNS"      "${DNS_SERVERS}"
+    fila "Acceso"   "$acceso"
+    echo
 
-    read -r -p "[OK] ¿Desplegar VM ahora? (s/N): " CONFIRM
+    read -r -p "¿Desplegar la VM ahora? [s/N]: " CONFIRM
 
     case "${CONFIRM,,}" in
         s|si|sí) ;;

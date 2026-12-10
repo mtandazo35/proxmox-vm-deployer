@@ -70,8 +70,12 @@ El asistente (`deploy-vm.sh`) recorre estas fases:
    por argv ni queda en texto plano en el YAML). Cada clave SSH pegada se
    valida con `ssh-keygen -lf` — una clave truncada o con typo se rechaza en
    el momento, no cuando la VM ya es inaccesible.
-7. **Red** — bridge (solo `vmbrN` reales: excluye `docker0`, `fwbr*` y los
-   sub-bridges `vmbrXvY`), VLAN opcional (1-4094), IPv4/CIDR/gateway, IPv6
+7. **Red** — bridge elegido de una tabla con estado, tipo, IP del nodo y
+   comentario de la GUI. La lista sale de la API de Proxmox: Linux bridges, OVS
+   y vnets SDN, **también los que están sin enlace** (un bridge interno sin
+   puertos con link); los cambios de red sin aplicar no salen. Sin API, respaldo
+   con `ip link` (solo `vmbrN`: fuera `docker0`, `fwbr*` y `vmbrXvY`). Una vnet
+   SDN no pregunta VLAN. VLAN opcional (1-4094), IPv4/CIDR/gateway, IPv6
    opcional (validada con `python3 ipaddress`), y DNS (cada server validado
    como IP). Con máscara `/32` (gateway fuera de subred, típico en hosting)
    añade `on-link: true` automáticamente.
@@ -170,7 +174,7 @@ que con un solo candidato la sonda se salta y no cuesta tiempo.
   (`lvm`/`lvmthin` vía `pvs`, `dir` vía `findmnt` — incluido root-on-ZFS —,
   `zfspool` vía `zpool list`) y consulta `lsblk ROTA`. En storage remoto
   (NFS/CIFS/CephFS/RBD) no se puede saber y el flag se omite — nunca se asume.
-- **Storage y bridge** — se listan los realmente disponibles/activos del nodo.
+- **Storage y bridge** — se listan los realmente disponibles del nodo; los bridges, con su estado (activo, sin enlace, apagado).
 - **`queues=`** — multiqueue virtio-net cuando `cores > 1`.
 - **Disco mínimo** — leído de la imagen real con `qemu-img info`, no
   hardcodeado (Debian 13 = 3 GB, Ubuntu noble = 3.5 GB, etc.).
@@ -413,6 +417,17 @@ llegaron a producción:
 
 ```bash
 bash tests/test-vm-description.sh deploy-vm.sh
+```
+
+### `tests/test-bridges.sh` — detección de bridges
+
+Simula la API (`pvesh`), `/sys/class/net` e `ip`: comprueba que un bridge sin
+enlace aparece, que los cambios sin aplicar no salen, el orden natural
+(`vmbr1` antes que `vmbr10`), que Enter elige `vmbr0`, que una vnet SDN no
+pregunta VLAN y el respaldo sin API.
+
+```bash
+bash tests/test-bridges.sh deploy-vm.sh
 ```
 
 ### `tests/run-tests.sh` — deploy completo E2E (59 aserciones)
