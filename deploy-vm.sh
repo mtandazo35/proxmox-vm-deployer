@@ -45,6 +45,9 @@
 # (VMID re-comprobado justo antes de escribirlos; si lo ocuparon, aborta sin tocar nada).
 # La autoactualizacion solo SUBE de version (nunca baja: un nodo con una copia de prueba
 # mas nueva ya no vuelve solo a la vieja) y lee de la rama 'estable' en vez de master.
+# Las claves SSH van en el user-data como escalares entre comillas simples (un comentario
+# con ': ' las parseaba como mapa y ' #' las truncaba) y las claves de host de la VM son
+# estables (ssh_deletekeys: false + marca en /etc/ssh): cambiar la IP ya no las regenera.
 # ==============================================================================
 
 set -Eeuo pipefail
@@ -1030,6 +1033,12 @@ generate_yaml() {
 
     ( umask 077 && : > "$YAML_FILE" )
 
+    # ssh_deletekeys: false -> al cambiar la IP Proxmox cambia el instance-id y
+    # cloud-init se re-ejecuta como instancia nueva; con el valor por defecto (true)
+    # borraria y regeneraria las claves de host y los clientes verian "REMOTE HOST
+    # IDENTIFICATION HAS CHANGED". Como no hay garantia de que la imagen venga sin
+    # claves de host (compartirlas entre VMs seria peor), el bootcmd de mas abajo las
+    # borra solo la primera vez en la vida de la VM (marca persistente en /etc/ssh).
     cat > "$YAML_FILE" << EOF
 #cloud-config
 hostname: ${NOMBRE,,}
@@ -1043,6 +1052,7 @@ growpart:
   devices: ['/']
 
 ssh_pwauth: ${SSH_PWAUTH}
+ssh_deletekeys: false
 
 users:
   - name: root
@@ -1050,9 +1060,14 @@ users:
 EOF
 
     if [ ${#SSH_KEYS[@]} -gt 0 ]; then
+        # Cada clave va como escalar YAML entre comillas simples (las comillas
+        # internas se duplican). Sin ellas un comentario con ': ' se parsea como
+        # mapa y uno con ' #' se trunca: cloud-init no instala la clave y en el
+        # modo "solo clave" la VM queda inaccesible.
+        local q="'"
         echo "    ssh_authorized_keys:" >> "$YAML_FILE"
         for key in "${SSH_KEYS[@]}"; do
-            echo "      - ${key}" >> "$YAML_FILE"
+            echo "      - '${key//$q/$q$q}'" >> "$YAML_FILE"
         done
     fi
 
@@ -1154,9 +1169,12 @@ RCEOF
         # para que el resolv.conf temporal (DNS durante la fase de paquetes)
         # solo se escriba en el primer boot y no pise en cada reinicio el
         # symlink a systemd-resolved que configura runcmd.
+        # El primer elemento de bootcmd (marca de claves de host) corre antes que el
+        # modulo ssh; ver el comentario de ssh_deletekeys al inicio de la funcion.
         cat >> "$YAML_FILE" << EOF
 
 bootcmd:
+  - '[ -f /etc/ssh/.deploy-vm-hostkeys ] || { rm -f /etc/ssh/ssh_host_*; touch /etc/ssh/.deploy-vm-hostkeys; }'
   - |
     cloud-init-per instance deploy-dns sh -c 'rm -f /etc/resolv.conf; for ns in ${DNS_SERVERS}; do echo "nameserver \$ns" >> /etc/resolv.conf; done'
 
@@ -1212,6 +1230,7 @@ EOF
         cat >> "$YAML_FILE" << EOF
 
 bootcmd:
+  - '[ -f /etc/ssh/.deploy-vm-hostkeys ] || { rm -f /etc/ssh/ssh_host_*; touch /etc/ssh/.deploy-vm-hostkeys; }'
   - |
     cloud-init-per instance deploy-dns sh -c 'rm -f /etc/resolv.conf; for ns in ${DNS_SERVERS}; do echo "nameserver \$ns" >> /etc/resolv.conf; done'
 

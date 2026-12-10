@@ -84,7 +84,11 @@ El asistente (`deploy-vm.sh`) recorre estas fases:
     - `user-data-<VMID>.yaml`: hostname/FQDN `.internal`, timezone
       `America/Guayaquil`, growpart, auth según el modo, sysctl IPv6 estático
       (`accept_ra=0`) si aplica, `package_update/upgrade`, paquetes
-      (`qemu-guest-agent`, `curl`, `htop`), DNS
+      (`qemu-guest-agent`, `curl`, `htop`), las claves SSH como escalares YAML
+      entre comillas simples (un comentario con `: ` o ` #` ya no las rompe),
+      `ssh_deletekeys: false` más una marca `/etc/ssh/.deploy-vm-hostkeys` en
+      `bootcmd` que borra las claves de host que traiga la imagen solo la
+      primera vez (así cambiar la IP no regenera las claves de host de la VM), DNS
       temporal por `bootcmd` (envuelto en `cloud-init-per instance`: corre
       **solo el primer boot**), y `runcmd` que configura DNS definitivo,
       sshd (`/etc/ssh/sshd_config.d/60-deploy.conf`, aplicado solo si
