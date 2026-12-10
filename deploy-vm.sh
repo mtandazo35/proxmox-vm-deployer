@@ -1,6 +1,6 @@
 #!/bin/bash
 # ==============================================================================
-# Cloud-Init Proxmox - Instalador Modular V8.8
+# Cloud-Init Proxmox - Instalador Modular V8.9
 # Cambios 8.0: red por MAC fija (OUI Proxmox) en vez de match por driver/nombre
 # Cambios 8.1: set -E + trap EXIT (rollback cubre fallos dentro de funciones),
 # checksum por nombre remoto (Ubuntu nunca se verificaba), validación AUTH_MODE/
@@ -55,6 +55,11 @@
 # sino tras confirmar el despliegue (apply_snippet_storage): cancelar no deja cambiada la config
 # del nodo. Y la espera del reinicio por kernel ya no avisa «no volvio» si el agente solo fallo
 # un momento: sin marca /run/deploy-reboot-required y con el mismo boot_id no hay reinicio.
+# Cambios 8.9: el user-data pide 'locale: C.UTF-8' y no 'en_US.UTF-8'. Las imagenes
+# genericcloud de Debian solo traen generados C, C.utf8 y POSIX (/etc/locale.gen vacio),
+# asi que update-locale salia con 255 y el modulo 'locale' de cloud-init quedaba en error:
+# la VM salia perfecta pero la comprobacion de 'cloud-init status' (v8.7) avisaba de fallo.
+# El defecto venia del primer commit y lo destapo la comprobacion, no la introdujo.
 # ==============================================================================
 
 set -Eeuo pipefail
@@ -77,7 +82,7 @@ SUCCESS=false; ROLLBACK_EXECUTED=false; LOG_FILE=""; NETWORK_YAML_FILE=""; YAML_
 VM_CREATED=false; SNIPPETS_OURS=false
 VM_MAC=""; IMG_MIN_GB="2"; PERMIT_ROOT_LOGIN=""
 IPV6_VAL=""
-VERSION="8.8"
+VERSION="8.9"
 # Los nodos leen la rama 'estable'; master queda para desarrollo. Publicar una
 # version = fusionarla en 'estable' (git push origin <commit>:estable).
 SCRIPT_URL="https://raw.githubusercontent.com/mtandazo35/proxmox-vm-deployer/estable/deploy-vm.sh"
@@ -1060,13 +1065,17 @@ generate_yaml() {
     # IDENTIFICATION HAS CHANGED". Como no hay garantia de que la imagen venga sin
     # claves de host (compartirlas entre VMs seria peor), el bootcmd de mas abajo las
     # borra solo la primera vez en la vida de la VM (marca persistente en /etc/ssh).
+    # locale: C.UTF-8 y no en_US.UTF-8 -> C.UTF-8 esta siempre generado en Debian y en
+    # Ubuntu; en_US.UTF-8 NO lo esta en las imagenes genericcloud de Debian
+    # (/etc/locale.gen vacio), y ahi el modulo locale de cloud-init falla con exit 255
+    # y deja 'cloud-init status' en error aunque la VM quede perfecta.
     cat > "$YAML_FILE" << EOF
 #cloud-config
 hostname: ${NOMBRE,,}
 fqdn: ${NOMBRE,,}.internal
 manage_etc_hosts: true
 timezone: America/Guayaquil
-locale: en_US.UTF-8
+locale: C.UTF-8
 
 growpart:
   mode: auto

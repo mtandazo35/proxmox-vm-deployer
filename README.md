@@ -356,9 +356,10 @@ Para publicar una versión:
    (y ahora además nunca baja de versión, así que una copia más nueva se respeta).
 3. Publicar = llevar el commit a `estable`: `git push origin <commit>:estable`.
 
-**Transición a la v8.8.** Los nodos con v8.5–v8.7 todavía leen `master`, así que
-la **primera** publicación de la v8.8 hay que subirla a `estable` **y también a
-`master`**. Desde ahí, solo `estable`.
+**Nodos que todavía no han visto la v8.8.** Los que corren v8.5–v8.7 siguen
+leyendo `master`, así que mientras quede alguno hay que empujar cada versión a
+`estable` **y también a `master`**. Un nodo ya actualizado a v8.8 o superior lee
+solo `estable`.
 
 ---
 
@@ -465,6 +466,36 @@ ssh root@<host-debian> "apt-get install -y python3-yaml && bash /root/deploy-tes
 Resultado esperado: `FAIL: 0 — 🟢 TODAS LAS PRUEBAS PASARON`.
 Descarga ~1 GB de imágenes reales la primera vez (quedan cacheadas en
 `/var/lib/vz/template/iso/`).
+
+---
+
+## v8.9 — el locale que hacía fallar a cloud-init
+
+Primer despliegue real con la v8.8: la VM salió perfecta —IP correcta, agente
+activo, disco redimensionado— y el script terminó con `[AVISO] cloud-init
+terminó con errores (error)`. El único módulo caído era `locale`:
+
+```
+'locale' ... ['update-locale', '--locale-file=/etc/default/locale',
+              'LANG=en_US.UTF-8'] Exit code: 255
+```
+
+Las imágenes **genericcloud de Debian** traen el paquete `locales` instalado pero
+`/etc/locale.gen` vacío: los únicos locales generados son `C`, `C.utf8` y `POSIX`.
+Pedir `en_US.UTF-8` en el user-data es pedir uno que no existe, así que
+`update-locale` sale con 255 y cloud-init marca la ejecución como fallida.
+El sistema se queda en `LANG=C.UTF-8`.
+
+El user-data pide ahora **`locale: C.UTF-8`**, que está siempre generado tanto en
+Debian como en Ubuntu, así que el módulo ya no puede fallar. Para un servidor es
+equivalente o mejor que un locale regional: es UTF-8 y no arrastra las sorpresas
+de ordenación ni de formato numérico de `en_US`. Las VMs de Ubuntu, donde
+`en_US.UTF-8` sí estaba generado, también quedan en `C.UTF-8`.
+
+**El defecto venía del primer commit del repo**, no de la v8.8: la línea
+`locale: en_US.UTF-8` está desde `3a44083` y llevaba años fallando en silencio.
+Lo que cambió es que la v8.7 añadió la comprobación de `cloud-init status`, y es
+ella la que lo destapó. O sea: la comprobación hizo su trabajo.
 
 ---
 
