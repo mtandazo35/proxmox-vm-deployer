@@ -15,7 +15,7 @@ genericcloud / cloud images, verificadas por checksum).
 Desde la consola del nodo Proxmox (como `root`):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mtandazo35/proxmox-vm-deployer/master/deploy-vm.sh -o /root/deploy-vm.sh && chmod +x /root/deploy-vm.sh && /root/deploy-vm.sh
+curl -fsSL https://raw.githubusercontent.com/mtandazo35/proxmox-vm-deployer/estable/deploy-vm.sh -o /root/deploy-vm.sh && chmod +x /root/deploy-vm.sh && /root/deploy-vm.sh
 ```
 
 Descarga la última versión a `/root/deploy-vm.sh`, la hace ejecutable y arranca
@@ -27,7 +27,7 @@ el asistente. Deja el script en `/root/` para reutilizarlo (`/root/deploy-vm.sh`
 > proceso, que conserva `stdin` como la terminal:
 >
 > ```bash
-> bash <(curl -fsSL https://raw.githubusercontent.com/mtandazo35/proxmox-vm-deployer/master/deploy-vm.sh)
+> bash <(curl -fsSL https://raw.githubusercontent.com/mtandazo35/proxmox-vm-deployer/estable/deploy-vm.sh)
 > ```
 
 ---
@@ -329,6 +329,30 @@ de sumas, se reutiliza lo cacheado en lugar de descargar algo no verificable.
 **Migración automática:** los nodos que venían de v8.1 tienen el archivo con el
 nombre viejo. En la primera corrida se le calcula el hash y se reetiqueta, así
 que si resulta ser la build vigente **no se descarga nada**.
+
+---
+
+## Publicar una versión (autoactualización)
+
+Al arrancar, el script se compara con la copia publicada en GitHub y **solo se
+reemplaza si la publicada tiene una versión mayor** (`VERSION="x.y"`, comparada
+con `sort -V`). Si es igual no hace nada, y si es menor —una copia de prueba más
+nueva que la publicada— **no baja de versión**. Si no puede leer la versión de la
+descarga, no instala nada.
+
+Los nodos leen la rama **`estable`**, no `master`: así un push a `master` ya no es
+un despliegue como root en todos los nodos. `master` queda para desarrollo.
+
+Para publicar una versión:
+
+1. Subir `VERSION` en `deploy-vm.sh` (y la línea 3 de la cabecera).
+2. Probar en un nodo sin que se pise con la publicada: `deploy-vm.sh --sin-actualizar`
+   (y ahora además nunca baja de versión, así que una copia más nueva se respeta).
+3. Publicar = llevar el commit a `estable`: `git push origin <commit>:estable`.
+
+**Transición a la v8.8.** Los nodos con v8.5–v8.7 todavía leen `master`, así que
+la **primera** publicación de la v8.8 hay que subirla a `estable` **y también a
+`master`**. Desde ahí, solo `estable`.
 
 ---
 

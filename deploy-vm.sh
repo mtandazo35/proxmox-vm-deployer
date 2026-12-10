@@ -1,6 +1,6 @@
 #!/bin/bash
 # ==============================================================================
-# Cloud-Init Proxmox - Instalador Modular V8.7
+# Cloud-Init Proxmox - Instalador Modular V8.8
 # Cambios 8.0: red por MAC fija (OUI Proxmox) en vez de match por driver/nombre
 # Cambios 8.1: set -E + trap EXIT (rollback cubre fallos dentro de funciones),
 # checksum por nombre remoto (Ubuntu nunca se verificaba), validación AUTH_MODE/
@@ -43,6 +43,8 @@
 # toma ese ID el 'qm create' falla y el rollback borraba la VM y los snippets AJENOS.
 # Ahora solo destruye con VM_CREATED=true y solo borra snippets con SNIPPETS_OURS=true
 # (VMID re-comprobado justo antes de escribirlos; si lo ocuparon, aborta sin tocar nada).
+# La autoactualizacion solo SUBE de version (nunca baja: un nodo con una copia de prueba
+# mas nueva ya no vuelve solo a la vieja) y lee de la rama 'estable' en vez de master.
 # ==============================================================================
 
 set -Eeuo pipefail
@@ -65,8 +67,10 @@ SUCCESS=false; ROLLBACK_EXECUTED=false; LOG_FILE=""; NETWORK_YAML_FILE=""; YAML_
 VM_CREATED=false; SNIPPETS_OURS=false
 VM_MAC=""; IMG_MIN_GB="2"; PERMIT_ROOT_LOGIN=""
 IPV6_VAL=""
-VERSION="8.7"
-SCRIPT_URL="https://raw.githubusercontent.com/mtandazo35/proxmox-vm-deployer/master/deploy-vm.sh"
+VERSION="8.8"
+# Los nodos leen la rama 'estable'; master queda para desarrollo. Publicar una
+# version = fusionarla en 'estable' (git push origin <commit>:estable).
+SCRIPT_URL="https://raw.githubusercontent.com/mtandazo35/proxmox-vm-deployer/estable/deploy-vm.sh"
 MODE="deploy"; TARGET_VMID=""; SELF_UPDATE=1
 
 case "${1:-}" in
@@ -82,9 +86,12 @@ for _a in "$@"; do
 done
 
 # ==================== AUTOACTUALIZACION ====================
-# Descarga la ultima version, la valida y se reejecuta. Todo fallo es NO
-# fatal: si GitHub no responde o la descarga no convence, se sigue con la
-# copia local en vez de dejar al usuario sin instalador.
+# Descarga la ultima version publicada (rama 'estable'), la valida y se
+# reejecuta. Solo SUBE de version: si la publicada es igual o mas vieja que la
+# local, no se toca nada. Todo fallo es NO fatal (esto corre antes del trap de
+# rollback, y bajo 'set -e' un fallo aqui mataria el script): si GitHub no
+# responde o la descarga no convence, se sigue con la copia local en vez de
+# dejar al usuario sin instalador.
 # Sustituir el fichero en caliente es seguro porque `mv` solo cambia la
 # entrada de directorio: el bash en curso mantiene abierto el inodo viejo,
 # y ademas se hace exec inmediatamente despues.
@@ -94,7 +101,7 @@ self_update() {
     [ "$MODE" = "help" ] && return 0
     command -v curl >/dev/null 2>&1 || return 0
 
-    local self nuevo ver
+    local self nuevo rv
     self=$(readlink -f "$0" 2>/dev/null || echo "$0")
     # Con `bash <(curl ...)` $0 es /dev/fd/N: no hay fichero que reemplazar.
     [ -f "$self" ] || return 0
@@ -109,20 +116,34 @@ self_update() {
         echo -e "${YELLOW}[AVISO] La descarga no parece el script; sigo con la copia local.${NC}"
         rm -f "$nuevo"; return 0
     fi
-    if cmp -s "$nuevo" "$self"; then
+    # Version publicada = la linea VERSION="..." del fichero descargado. Con sed -E
+    # y no 'grep -P': -P falla con locales multibyte no UTF-8. El '|| true' es
+    # obligatorio: con pipefail + set -e, un fallo en una asignacion asi (p.ej. el
+    # SIGPIPE de 'head') mataria el script antes de que exista el trap de rollback.
+    rv=$(sed -n -E 's/^VERSION="([0-9.]+)".*/\1/p' "$nuevo" 2>/dev/null | head -1 || true)
+    if [ -z "$rv" ]; then
+        echo -e "${YELLOW}[AVISO] No pude leer la version de la descarga; NO se instala, sigo con la copia local (v${VERSION}).${NC}"
+        rm -f "$nuevo"; return 0
+    fi
+    if [ "$rv" = "$VERSION" ]; then
         rm -f "$nuevo"
         echo -e "  ${GREEN}[OK] Ya tienes la ultima version (v${VERSION}).${NC}"
         return 0
+    fi
+    # La publicada solo gana si es estrictamente mayor (sort -V: 8.10 > 8.9).
+    # Si fuera menor, la copia local es una version de prueba mas nueva: no se baja.
+    if [ "$(printf '%s\n' "$VERSION" "$rv" | sort -V | tail -1)" != "$rv" ]; then
+        echo -e "  ${CYAN}[INFO] Tu copia (v${VERSION}) es mas nueva que la publicada (v${rv}); no se baja de version.${NC}"
+        rm -f "$nuevo"; return 0
     fi
     # No instalar algo que no arranca: es la unica copia que tiene el nodo.
     if ! bash -n "$nuevo" 2>/dev/null; then
         echo -e "${YELLOW}[AVISO] La version de GitHub tiene errores de sintaxis; NO se instala.${NC}"
         rm -f "$nuevo"; return 0
     fi
-    ver=$(grep -m1 -oE "Instalador Modular V[0-9.]+" "$nuevo" | grep -oE "[0-9.]+$" || true)
     cp -a "$self" "${self}.anterior" 2>/dev/null || true
     mv "$nuevo" "$self" && chmod +x "$self"
-    echo -e "  ${GREEN}[OK] Actualizado v${VERSION} -> v${ver:-?}. Reiniciando el script...${NC}\n"
+    echo -e "  ${GREEN}[OK] Actualizado v${VERSION} -> v${rv}. Reiniciando el script...${NC}\n"
     export DEPLOY_VM_UPDATED=1
     exec bash "$self" "$@"
 }
@@ -1554,8 +1575,9 @@ show_help() {
   deploy-vm.sh --sin-actualizar     No buscar version nueva al arrancar.
 
 AUTOACTUALIZACION
-  Al arrancar descarga la ultima version de GitHub, la valida (que sea un
-  script y que pase 'bash -n') y se reejecuta. La copia anterior queda en
+  Al arrancar descarga la ultima version de GitHub (rama estable), la valida
+  (que sea un script y que pase 'bash -n') y se reejecuta. Solo instala una
+  version MAYOR que la local: nunca baja de version. La copia anterior queda en
   deploy-vm.sh.anterior. Si GitHub no responde, sigue con la copia local.
 
 CUANDO HACE FALTA --cambiar-ip
