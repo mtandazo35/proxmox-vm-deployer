@@ -38,6 +38,11 @@
 # espera a 'cloud-init status: done' y al reinicio (boot_id nuevo) en vez de dar
 # la VM por lista al primer ping del agente. Y un Ctrl+C durante esa espera ya no
 # destruye la VM.
+# Cambios 8.8: el rollback ya no destruye una VM que no creo este script: entre
+# validar el VMID libre y 'qm create' pasan minutos de preguntas, y si otro operador
+# toma ese ID el 'qm create' falla y el rollback borraba la VM y los snippets AJENOS.
+# Ahora solo destruye con VM_CREATED=true y solo borra snippets con SNIPPETS_OURS=true
+# (VMID re-comprobado justo antes de escribirlos; si lo ocuparon, aborta sin tocar nada).
 # ==============================================================================
 
 set -Eeuo pipefail
@@ -54,6 +59,10 @@ IPV6_CONFIGURED=false; GW_IPV6=""; DNS_SERVERS=""
 OS_TYPE="debian"; OS_PRETTY=""
 CPU_TYPE="host"; STORAGE_SSD_FLAG=""
 SUCCESS=false; ROLLBACK_EXECUTED=false; LOG_FILE=""; NETWORK_YAML_FILE=""; YAML_FILE=""
+# Propiedad de lo que el rollback puede borrar: solo se destruye la VM si ESTE
+# script ejecuto 'qm create' con exito, y solo se borran los snippets si ESTE
+# script los va a escribir (VMID libre re-comprobado justo antes de escribirlos).
+VM_CREATED=false; SNIPPETS_OURS=false
 VM_MAC=""; IMG_MIN_GB="2"; PERMIT_ROOT_LOGIN=""
 IPV6_VAL=""
 VERSION="8.7"
@@ -342,12 +351,23 @@ rollback() {
         echo -e "${YELLOW}==> Revisa el archivo de log para ver el error exacto: ${LOG_FILE}${NC}"
     fi
 
-    qm status "$VMID" &>/dev/null && {
-        qm stop "$VMID" --skiplock 1 2>/dev/null
-        qm destroy "$VMID" --purge 1 2>/dev/null
-    }
-    [ -n "${YAML_FILE:-}" ] && [ -f "$YAML_FILE" ] && rm -f "$YAML_FILE"
-    [ -n "${NETWORK_YAML_FILE:-}" ] && [ -f "$NETWORK_YAML_FILE" ] && rm -f "$NETWORK_YAML_FILE"
+    # Solo se destruye lo que creo ESTE script. El VMID se valido libre minutos
+    # antes de 'qm create'; si otro operador lo tomo en medio, 'qm create' falla
+    # y esa VM es ajena: nunca se toca.
+    if [ "$VM_CREATED" = true ]; then
+        if qm status "$VMID" &>/dev/null; then
+            qm stop "$VMID" --skiplock 1 2>/dev/null
+            qm destroy "$VMID" --purge 1 2>/dev/null
+        fi
+    elif [ "$SNIPPETS_OURS" = true ]; then
+        echo -e "${YELLOW}==> No se creó ninguna VM: no se destruye nada. Se borran solo los snippets generados por este script.${NC}"
+    else
+        echo -e "${YELLOW}==> No se creó ninguna VM: no se destruye nada y no se borra ningún archivo.${NC}"
+    fi
+    if [ "$SNIPPETS_OURS" = true ]; then
+        if [ -n "${YAML_FILE:-}" ] && [ -f "$YAML_FILE" ]; then rm -f "$YAML_FILE"; fi
+        if [ -n "${NETWORK_YAML_FILE:-}" ] && [ -f "$NETWORK_YAML_FILE" ]; then rm -f "$NETWORK_YAML_FILE"; fi
+    fi
 
     exit 1
 }
@@ -1426,6 +1446,8 @@ ${IP_CHANGE_NOTE}
           --vga serial0 \
           --description "$VM_DESCRIPTION" \
           --cicustom "$CICUSTOM_ARG"
+        # A partir de aqui la VM es nuestra: el rollback ya puede destruirla.
+        VM_CREATED=true
 
         echo -e "\n[2/3] Redimensionando el disco duro..."
         qm resize "$VMID" scsi0 "${DISK}G"
@@ -1803,6 +1825,14 @@ case "$MODE" in
         ask_network
         ask_resources
         confirm_deployment
+        # Re-chequeo: entre validar el VMID y aqui pasaron minutos de preguntas y
+        # otro operador pudo tomarlo (dos ejecuciones simultaneas proponen el mismo
+        # nextid). Con SNIPPETS_OURS=false y VM_CREATED=false el rollback no borra nada.
+        if vmid_exists "$VMID"; then
+            echo -e "${RED}[ERROR] El ID $VMID lo ha ocupado otra VM mientras respondías; no se toca nada. Vuelve a ejecutar.${NC}"
+            exit 1
+        fi
+        SNIPPETS_OURS=true
         generate_yaml
         generate_network_yaml
         deploy_vm

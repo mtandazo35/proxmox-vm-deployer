@@ -110,6 +110,12 @@ dispara una única pasada de limpieza: detiene y destruye la VM parcial
 log exacto donde quedó el error. Si aún no se había creado nada, lo dice
 explícitamente ("No se hicieron cambios en el nodo").
 
+Solo destruye lo que creó **este** script: la VM únicamente si su propio
+`qm create` terminó bien, y los snippets únicamente si los escribió él (el VMID
+se vuelve a comprobar justo antes de escribirlos). Si otro operador tomó ese ID
+mientras respondías las preguntas, el script aborta sin tocar la VM ni los
+snippets ajenos.
+
 ---
 
 ## Selección automática de mirror
