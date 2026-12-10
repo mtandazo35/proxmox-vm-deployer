@@ -543,15 +543,34 @@ MAC**, que era todo el motivo del arreglo de la v8:
   mac_address: 'bc:24:11:fa:5e:17'
   subnets:
   - type: static
-    address: '10.87.87.3'
+    address: '192.0.2.3'
     netmask: '255.255.255.0'
-    gateway: '10.87.87.1'
+    gateway: '192.0.2.1'
 ```
 
 `--cambiar-ip` funciona en los dos modos y **migra de uno al otro**: si la nueva
 configuración deja de necesitar snippet lo retira del `cicustom` y la pestaña del
 panel vuelve a funcionar; si pasa a necesitarlo, lo crea y avisa de que el panel
 deja de servir. Las notas de cada VM dicen cuál de los dos casos es el suyo.
+
+**`--cambiar-ip` re-aprovisiona la VM entera.** Cambiar la IP cambia el
+`instance-id`, y cloud-init vuelve a ejecutar todo el user-data como si la VM
+fuera nueva: la contraseña de root vuelve a la del despliegue (el `chpasswd` del
+user-data), se repite el `apt upgrade` (y la VM puede reiniciarse sola si cambia
+el kernel) y, en las VMs creadas antes de la v8.8 —cuyo user-data no lleva
+`ssh_deletekeys: false`—, cambian las claves de host SSH, así que hay que borrar
+la entrada vieja de `known_hosts`. El script avisa de todo esto antes de pedir
+confirmación.
+
+En las VMs Ubuntu hay un efecto más: el user-data escribe
+`/etc/netplan/99-cloud-init-override.yaml` con la IP, el gateway y el DNS **del
+despliegue**, y al re-ejecutarse lo reescribiría con la IP vieja (sola o junto a
+la nueva). Por eso `--cambiar-ip` quita ese elemento del `runcmd` del user-data
+(tras el respaldo y comprobando que el YAML sigue cargando; si algo falla,
+restaura) y borra el fichero viejo dentro de la VM antes de apagarla. Con la VM
+apagada eso último no se puede hacer desde fuera: el script avisa de que hay que
+borrarlo desde la consola. Al terminar avisa también si el agente invitado sigue
+viendo la IP vieja.
 
 ## v8.3 — cambiar la IP de una VM ya creada
 

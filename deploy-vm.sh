@@ -48,6 +48,9 @@
 # Las claves SSH van en el user-data como escalares entre comillas simples (un comentario
 # con ': ' las parseaba como mapa y ' #' las truncaba) y las claves de host de la VM son
 # estables (ssh_deletekeys: false + marca en /etc/ssh): cambiar la IP ya no las regenera.
+# --cambiar-ip ya no deja volver la IP vieja: el user-data de Ubuntu escribia un override de
+# netplan con la IP del despliegue y, al re-ejecutarse cloud-init, lo reescribia. Ahora se
+# quita ese elemento del runcmd y se borra el fichero viejo; ademas avisa de que re-aprovisiona.
 # ==============================================================================
 
 set -Eeuo pipefail
@@ -1641,6 +1644,69 @@ change_ip_rollback() {
     exit 1
 }
 
+# Quita del user-data de una VM Ubuntu el elemento de runcmd que escribe
+# /etc/netplan/99-cloud-init-override.yaml con la IP, el gateway y el DNS del
+# DESPLIEGUE. Al cambiar la IP, cloud-init se re-ejecuta como instancia nueva y
+# ese elemento reescribiria el override con la IP VIEJA, que volveria a la VM.
+# Solo toca la seccion raiz 'runcmd:' (acaba en la siguiente linea que empieza por
+# un caracter que no es espacio): agrupa los elementos ('  - ' y sus lineas de
+# sangria) y descarta el que menciona el override. El resto queda identico.
+# Si algo falla sale con error y el trap de change_vm_ip restaura el respaldo.
+strip_netplan_override() {
+    local f="$1" tmp fallo=""
+    if ! tmp=$(mktemp "${f}.XXXXXX" 2>/dev/null); then
+        echo -e "${RED}[ERROR] No se pudo crear un temporal junto a ${f}.${NC}"
+        exit 1
+    fi
+    if ! awk -v needle="99-cloud-init-override.yaml" '
+        function volcar_elemento(   i) {
+            if (n > 0 && !descartar) { for (i = 1; i <= n; i++) print el[i] }
+            n = 0; descartar = 0
+        }
+        function volcar_blancos(   i) {
+            for (i = 1; i <= nb; i++) print blancos[i]
+            nb = 0
+        }
+        !en_runcmd { print; if ($0 ~ /^runcmd:[ \t]*$/) en_runcmd = 1; next }
+        $0 ~ /^[ \t]*$/ { blancos[++nb] = $0; next }
+        $0 ~ /^[^ \t]/ { volcar_elemento(); volcar_blancos(); en_runcmd = 0; print; next }
+        $0 ~ /^  - / {
+            volcar_elemento(); volcar_blancos()
+            el[++n] = $0
+            if (index($0, needle)) descartar = 1
+            next
+        }
+        {
+            if (n == 0) { volcar_blancos(); print; next }
+            for (j = 1; j <= nb; j++) el[++n] = blancos[j]
+            nb = 0
+            el[++n] = $0
+            if (index($0, needle)) descartar = 1
+        }
+        END { volcar_elemento(); volcar_blancos() }
+    ' "$f" > "$tmp"; then
+        fallo="fallo awk"
+    elif grep -qF "99-cloud-init-override.yaml" "$tmp"; then
+        fallo="la cadena sigue en el fichero"
+    elif [ "$(head -n 1 "$tmp")" != "#cloud-config" ]; then
+        fallo="la primera linea ya no es #cloud-config"
+    elif command -v python3 >/dev/null && python3 -c "import yaml" 2>/dev/null \
+         && ! python3 -c 'import sys, yaml
+d = yaml.safe_load(open(sys.argv[1]))
+sys.exit(0 if isinstance(d, dict) and isinstance(d.get("runcmd"), list) else 1)' "$tmp" 2>/dev/null; then
+        fallo="el YAML resultante no carga o runcmd ya no es una lista"
+    fi
+    if [ -n "$fallo" ]; then
+        rm -f "$tmp"
+        echo -e "${RED}[ERROR] No se pudo quitar el override de netplan del user-data (${fallo}).${NC}"
+        exit 1
+    fi
+    # cat > conserva permisos y propietario del original (0600)
+    cat "$tmp" > "$f"
+    rm -f "$tmp"
+    echo -e "${GREEN}[OK] Quitado del user-data el override de netplan con la IP del despliegue.${NC}"
+}
+
 change_vm_ip() {
     # PRIMERO de todo: el trap del despliegue hace `qm destroy $VMID --purge`
     # ante cualquier error o Ctrl+C. Aqui trabajamos sobre una VM existente CON
@@ -1679,6 +1745,15 @@ change_vm_ip() {
     SNIPPET_FULL_PATH=$(snippet_dir_for_storage "$snipstore")
     NETWORK_YAML_FILE="${SNIPPET_FULL_PATH}/network-data-${id}.yaml"
 
+    # user-data de la VM (userref = <storage>:snippets/<archivo>): vacio si la VM
+    # no tiene cicustom user= o el fichero no existe en este nodo. UD_HAD_OVERRIDE
+    # recuerda mas abajo si traia el override de netplan con la IP del despliegue.
+    local USERDATA_FILE="" UD_HAD_OVERRIDE=false OLD_IPV4="" ud_dir
+    if [ -n "$userref" ]; then
+        ud_dir=$(snippet_dir_for_storage "${userref%%:*}")
+        if [ -f "${ud_dir}/${userref##*/}" ]; then USERDATA_FILE="${ud_dir}/${userref##*/}"; fi
+    fi
+
     echo -e "\n${CYAN}--- Configuracion actual (la que de verdad se aplica) ---${NC}"
     if [ "$HAD_SNIPPET" = true ] && [ -f "$NETWORK_YAML_FILE" ]; then
         echo -e "  origen: snippet de red (${NETWORK_YAML_FILE})"
@@ -1688,6 +1763,14 @@ change_vm_ip() {
         awk -F': ' '/^ipconfig0:/{print "  "$2}' <<< "$conf"
     fi
     echo -e "${CYAN}---------------------------------------------------------${NC}"
+
+    # IPv4 actual, ANTES de pedir la nueva: al final sirve para avisar si la VM
+    # todavia la tiene. Primero ipconfig0 (ip=A.B.C.D/NN) y, si no sale de ahi, la
+    # primera direccion IPv4 con prefijo del snippet de red. Puede quedar vacia.
+    OLD_IPV4=$(grep -oP '^ipconfig0:.*?\bip=\K[0-9]{1,3}(\.[0-9]{1,3}){3}' <<< "$conf" || true)
+    if [ -z "$OLD_IPV4" ] && [ "$HAD_SNIPPET" = true ] && [ -f "$NETWORK_YAML_FILE" ]; then
+        OLD_IPV4=$(grep -oP '^\s+- \K[0-9]{1,3}(\.[0-9]{1,3}){3}(?=/)' "$NETWORK_YAML_FILE" | head -n 1 || true)
+    fi
 
     # ---- nueva IPv4 ----
     while true; do
@@ -1741,6 +1824,11 @@ change_vm_ip() {
 
     echo -e "\n${YELLOW}==> Se aplicara a la VM ${id}: ${IPV4_VAL}/${IPV4_CIDR} gw ${GW_IPV4}${NC}"
     echo -e "${YELLOW}    Implica APAGAR y ENCENDER la VM (no vale reboot).${NC}"
+    # Cambiar la IP cambia el instance-id: cloud-init corre otra vez TODO el user-data.
+    echo -e "${YELLOW}    La VM se re-aprovisiona con cloud-init: la contraseña de root vuelve a la del despliegue y se repite el apt upgrade (puede reiniciar sola).${NC}"
+    if [ -n "$USERDATA_FILE" ] && ! grep -q 'ssh_deletekeys: false' "$USERDATA_FILE"; then
+        echo -e "${YELLOW}    VM creada antes de la v8.8: sus claves de host SSH cambiaran (borra la entrada vieja de known_hosts).${NC}"
+    fi
     read -r -p "Confirmas? (s/N): " OK
     # M3: el resto del script acepta si/yes; aqui solo valia una "s" suelta y
     # quien escribia "si" cancelaba sin querer.
@@ -1749,9 +1837,17 @@ change_vm_ip() {
     mkdir -p /root/backups
     CHIP_BACKUP="/root/backups/pre-cambiar-ip-${id}-$(date +%Y%m%d-%H%M%S).tar.gz"
     tar czf "$CHIP_BACKUP" $([ -f "$NETWORK_YAML_FILE" ] && echo "$NETWORK_YAML_FILE") \
+        $([ -f "$USERDATA_FILE" ] && echo "$USERDATA_FILE") \
         "/etc/pve/qemu-server/${id}.conf" 2>/dev/null || true
     echo -e "${GREEN}[OK] Respaldo: ${CHIP_BACKUP}${NC}"
     trap change_ip_rollback EXIT
+
+    # 0) el user-data de Ubuntu escribe un override de netplan con la IP del
+    #    DESPLIEGUE; sin quitarlo, el re-aprovisionamiento la devolveria a la VM.
+    if [ -n "$USERDATA_FILE" ] && grep -qF '99-cloud-init-override.yaml' "$USERDATA_FILE"; then
+        UD_HAD_OVERRIDE=true
+        strip_netplan_override "$USERDATA_FILE"
+    fi
 
     # 1) dejar la VM en el modo que exige la configuracion NUEVA
     # A2: antes se construia "user=${userref}" y solo se aplicaba si userref no
@@ -1803,8 +1899,14 @@ change_vm_ip() {
     #    ve el mismo estado y NO reescribe /etc/netplan/50-cloud-init.yaml
     if qm status "$id" 2>/dev/null | grep -q running; then
         echo -e "${BLUE}==> Limpiando estado de cloud-init dentro de la VM...${NC}"
-        qm guest exec "$id" --timeout 60 -- /bin/sh -c 'cloud-init clean --logs' >/dev/null 2>&1 \
-            || echo -e "${YELLOW}[AVISO] No se pudo ejecutar 'cloud-init clean' (agente invitado?).${NC}"
+        # el rm borra el override viejo que ya existe en el disco de la VM (el
+        # user-data ya no lo reescribe, pero el fichero seguiria aplicandose)
+        if ! qm guest exec "$id" --timeout 60 -- /bin/sh -c 'rm -f /etc/netplan/99-cloud-init-override.yaml; cloud-init clean --logs' >/dev/null 2>&1; then
+            echo -e "${YELLOW}[AVISO] No se pudo ejecutar 'cloud-init clean' (agente invitado?).${NC}"
+            if [ "$UD_HAD_OVERRIDE" = true ]; then
+                echo -e "${YELLOW}[AVISO] Si dentro existe /etc/netplan/99-cloud-init-override.yaml (VMs Ubuntu), borralo desde la consola o la IP vieja volvera.${NC}"
+            fi
+        fi
         echo -e "${BLUE}==> Apagando la VM...${NC}"
         qm stop "$id" >/dev/null 2>&1 || true
         # A3: antes, agotado el bucle se seguia igual a `qm start`, que fallaba
@@ -1824,6 +1926,8 @@ change_vm_ip() {
                 exit 1
             fi
         fi
+    elif [ "$UD_HAD_OVERRIDE" = true ]; then
+        echo -e "${YELLOW}[AVISO] La VM estaba apagada: si dentro existe /etc/netplan/99-cloud-init-override.yaml (VMs Ubuntu), borralo desde la consola o la IP vieja volvera.${NC}"
     fi
 
     echo -e "${BLUE}==> Arrancando la VM...${NC}"
@@ -1847,6 +1951,17 @@ change_vm_ip() {
         echo -e "\n${YELLOW}[AVISO] La VM arranco pero el agente aun no reporta ${IPV4_VAL}.${NC}"
         echo -e "${YELLOW}        Comprueba con: qm guest cmd ${id} network-get-interfaces${NC}"
         echo -e "${YELLOW}        Respaldo por si hay que volver atras: ${CHIP_BACKUP}${NC}"
+    fi
+
+    # La IP vieja no deberia seguir en la VM (p. ej. un netplan que el user-data
+    # no controla). Solo avisa: no cambia SUCCESS ni el codigo de salida.
+    if [ -n "$OLD_IPV4" ] && [ "$OLD_IPV4" != "$IPV4_VAL" ]; then
+        local sigue_vieja=""
+        sigue_vieja=$(qm guest cmd "$id" network-get-interfaces 2>/dev/null \
+              | grep -o '"ip-address" : "[^"]*"' | cut -d'"' -f4 | grep -Fx "$OLD_IPV4" || true)
+        if [ -n "$sigue_vieja" ]; then
+            echo -e "${YELLOW}[AVISO] La VM todavia tiene la IP vieja ${OLD_IPV4}: revisa /etc/netplan dentro de la VM.${NC}"
+        fi
     fi
 }
 
