@@ -323,7 +323,7 @@ De ahí salen tres propiedades:
   el upstream ya está en disco, se verifica (lo que de paso detecta corrupción
   en el disco) y se usa.
 - Cuando el upstream **sí** publicó algo nuevo, se avisa y **se ofrece** en vez
-  de imponerlo: `¿Usar la imagen en caché y no descargar? [S/n]`, mostrando la
+  de imponerlo: `¿Usar la imagen en caché y no descargar? (s/n)` (Enter = sí), mostrando la
   antigüedad de la que tienes y cuántos MB pesa la nueva. El default es usar la
   caché, porque cloud-init hace `package_upgrade` en el primer arranque y la VM
   queda parcheada igual. Para automatizar: `IMAGE_REFRESH=never` (siempre caché)

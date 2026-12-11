@@ -1,6 +1,6 @@
 #!/bin/bash
 # ==============================================================================
-# Cloud-Init Proxmox - Instalador Modular V8.11
+# Cloud-Init Proxmox - Instalador Modular V8.12
 # Cambios 8.0: red por MAC fija (OUI Proxmox) en vez de match por driver/nombre
 # Cambios 8.1: set -E + trap EXIT (rollback cubre fallos dentro de funciones),
 # checksum por nombre remoto (Ubuntu nunca se verificaba), validación AUTH_MODE/
@@ -69,6 +69,8 @@
 # (seccion), iconos ✔ ✖ ⚠ ℹ en lugar de [OK]/[ERROR]/[AVISO]/[INFO], progreso con ▸,
 # preguntas «› Etiqueta (defecto):» (preg) y todos los mensajes con la misma sangria.
 # El azul oscuro de antes casi no se leia sobre fondo negro.
+# Cambios 8.12: las preguntas de si/no muestran «(s/n)» en minusculas. Enter sigue
+# eligiendo lo mismo que antes (no al desplegar/borrar/confirmar, si al usar la cache).
 # ==============================================================================
 
 set -Eeuo pipefail
@@ -112,7 +114,7 @@ SUCCESS=false; ROLLBACK_EXECUTED=false; LOG_FILE=""; NETWORK_YAML_FILE=""; YAML_
 VM_CREATED=false; SNIPPETS_OURS=false
 VM_MAC=""; IMG_MIN_GB="2"; PERMIT_ROOT_LOGIN=""
 IPV6_VAL=""
-VERSION="8.11"
+VERSION="8.12"
 # Los nodos leen la rama 'estable'; master queda para desarrollo. Publicar una
 # version = fusionarla en 'estable' (git push origin <commit>:estable).
 SCRIPT_URL="https://raw.githubusercontent.com/mtandazo35/proxmox-vm-deployer/estable/deploy-vm.sh"
@@ -324,7 +326,7 @@ prune_old_builds() {
     echo -e "\n  ${CYAN}▸ Builds antiguas en caché: ${#old[@]} ($(( total / 1048576 )) MB)${NC}"
     printf "   %s\n" "${old[@]##*/}"
     if [ ! -t 0 ]; then return 0; fi
-    read -r -p "$(preg "¿Borrarlas?" "s/N")" R || R=""
+    read -r -p "$(preg "¿Borrarlas?" "s/n")" R || R=""
     if [[ "${R,,}" =~ ^(s|si|sí|y|yes)$ ]]; then
         rm -f "${old[@]}"
         echo -e "   ${GREEN}✔ Liberados $(( total / 1048576 )) MB.${NC}"
@@ -611,7 +613,7 @@ select_os_and_download() {
                     always) USE_CACHE="no" ;;
                     *)
                         local R=""
-                        read -r -p "$(preg "¿Usar la imagen en caché y no descargar?" "S/n")" R || R=""
+                        read -r -p "$(preg "¿Usar la imagen en caché y no descargar?" "s/n")" R || R=""
                         [[ "${R,,}" =~ ^(n|no)$ ]] || USE_CACHE="si"
                         ;;
                 esac
@@ -1186,7 +1188,7 @@ confirm_deployment() {
     fila "Acceso"   "$acceso"
     echo
 
-    read -r -p "$(preg "¿Desplegar la VM ahora?" "s/N")" CONFIRM
+    read -r -p "$(preg "¿Desplegar la VM ahora?" "s/n")" CONFIRM
 
     case "${CONFIRM,,}" in
         s|si|sí) ;;
@@ -2019,7 +2021,7 @@ change_vm_ip() {
     if [ -n "$USERDATA_FILE" ] && ! grep -q 'ssh_deletekeys: false' "$USERDATA_FILE"; then
         echo -e "${YELLOW}    VM creada antes de la v8.8: sus claves de host SSH cambiaran (borra la entrada vieja de known_hosts).${NC}"
     fi
-    read -r -p "$(preg "¿Confirmas?" "s/N")" OK
+    read -r -p "$(preg "¿Confirmas?" "s/n")" OK
     # M3: el resto del script acepta si/yes; aqui solo valia una "s" suelta y
     # quien escribia "si" cancelaba sin querer.
     [[ "${OK,,}" =~ ^(s|si|sí|y|yes)$ ]] || { echo "Cancelado."; trap - EXIT; exit 0; }
