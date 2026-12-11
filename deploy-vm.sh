@@ -1,6 +1,6 @@
 #!/bin/bash
 # ==============================================================================
-# Cloud-Init Proxmox - Instalador Modular V8.12
+# Cloud-Init Proxmox - Instalador Modular V8.13
 # Cambios 8.0: red por MAC fija (OUI Proxmox) en vez de match por driver/nombre
 # Cambios 8.1: set -E + trap EXIT (rollback cubre fallos dentro de funciones),
 # checksum por nombre remoto (Ubuntu nunca se verificaba), validación AUTH_MODE/
@@ -71,6 +71,10 @@
 # El azul oscuro de antes casi no se leia sobre fondo negro.
 # Cambios 8.12: las preguntas de si/no muestran «(s/n)» en minusculas. Enter sigue
 # eligiendo lo mismo que antes (no al desplegar/borrar/confirmar, si al usar la cache).
+# Cambios 8.13: preg descarta lo tecleado antes de cada pregunta (un Enter de mas
+# respondia solo «Bridge» y el numero escrito iba a la VLAN). Varias claves SSH en una
+# misma linea («clave1 Manuel, clave2 Vicente») se separan y se validan una a una:
+# antes solo entraba la primera y la segunda quedaba como comentario.
 # ==============================================================================
 
 set -Eeuo pipefail
@@ -91,7 +95,15 @@ seccion() {
 }
 
 # Texto de una pregunta para read -p: «  › Etiqueta (defecto): ».
+# Antes de mostrar la pregunta descarta lo tecleado de antemano: un Enter de
+# más (el que deja un pegado, o uno pulsado mientras pvesh tardaba) respondía
+# solo la pregunta siguiente con su valor por defecto. Solo en terminal: con la
+# entrada redirigida (pruebas) las respuestas van en cola a propósito.
 preg() {
+    if [ -t 0 ]; then
+        local basura
+        while IFS= read -r -t 0.05 -n 4096 basura; do :; done
+    fi
     if [ -n "${2:-}" ]; then
         printf "  ${BOLD}›${NC} %s ${DIM}(%s)${NC}: " "$1" "$2"
     else
@@ -114,7 +126,7 @@ SUCCESS=false; ROLLBACK_EXECUTED=false; LOG_FILE=""; NETWORK_YAML_FILE=""; YAML_
 VM_CREATED=false; SNIPPETS_OURS=false
 VM_MAC=""; IMG_MIN_GB="2"; PERMIT_ROOT_LOGIN=""
 IPV6_VAL=""
-VERSION="8.12"
+VERSION="8.13"
 # Los nodos leen la rama 'estable'; master queda para desarrollo. Publicar una
 # version = fusionarla en 'estable' (git push origin <commit>:estable).
 SCRIPT_URL="https://raw.githubusercontent.com/mtandazo35/proxmox-vm-deployer/estable/deploy-vm.sh"
@@ -916,17 +928,24 @@ ask_auth_mode() {
     fi
 
     if [[ "$AUTH_MODE" == "2" || "$AUTH_MODE" == "3" ]]; then
-        echo -e "${YELLOW}Pega tus claves SSH públicas (una por línea, presiona Enter en una línea vacía para terminar):${NC}"
-        local line
+        echo -e "  ${YELLOW}ℹ Pega las claves SSH públicas (una o varias por línea). Enter en una línea vacía para terminar:${NC}"
+        local line k nota
         while IFS= read -r line; do
             [[ -z "$line" ]] && break
-            # Validar formato: una clave truncada/typo en modo 2 = VM inaccesible
-            if ssh-keygen -lf /dev/stdin <<< "$line" >/dev/null 2>&1; then
-                SSH_KEYS+=("$line")
-                echo -e "  ${GREEN}✔ Clave válida agregada (${#SSH_KEYS[@]}).${NC}"
-            else
-                echo -e "  ${RED}✖ No parece una clave pública SSH válida — ignorada. Pega otra o Enter para terminar.${NC}"
-            fi
+            # Una línea puede traer varias claves (p. ej. «clave1 Manuel, clave2
+            # Vicente»): ssh-keygen solo valida la primera y el resto quedaba
+            # como comentario, sin acceso para la segunda persona.
+            while IFS= read -r k; do
+                [ -n "$k" ] || continue
+                # Validar formato: una clave truncada/typo en modo 2 = VM inaccesible
+                if ssh-keygen -lf /dev/stdin <<< "$k" >/dev/null 2>&1; then
+                    SSH_KEYS+=("$k")
+                    nota=$(awk '{ $1 = $2 = ""; sub(/^ +/, ""); print }' <<< "$k")
+                    echo -e "  ${GREEN}✔ Clave ${#SSH_KEYS[@]} agregada${nota:+: ${nota}}${NC}"
+                else
+                    echo -e "  ${RED}✖ No parece una clave pública SSH válida — ignorada: ${k:0:40}…${NC}"
+                fi
+            done < <(separar_claves "$line")
         done
         if [[ "$AUTH_MODE" == "2" && ${#SSH_KEYS[@]} -eq 0 ]]; then
             echo -e "  ${RED}✖ Modo 'solo clave SSH' requiere al menos una clave. Abortando.${NC}"
@@ -940,6 +959,15 @@ ask_auth_mode() {
     else
         PERMIT_ROOT_LOGIN="yes"                 # password permitido
     fi
+}
+
+# Parte una línea en claves SSH: un salto antes de cada tipo de clave que no
+# esté al principio, y fuera los separadores (coma, punto y coma, espacios).
+separar_claves() {
+    printf '%s\n' "$1" \
+        | sed -E 's/^[[:space:],;]+//' \
+        | sed -E 's/[[:space:],;]+((ssh-(ed25519|rsa|dss)|ecdsa-sha2-nistp(256|384|521)|sk-(ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com)[[:space:]]+AAAA)/\n\1/g' \
+        | sed -E 's/^[[:space:],;]+//; s/[[:space:],;]+$//'
 }
 
 # ==============================================================================

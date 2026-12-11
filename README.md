@@ -69,7 +69,9 @@ El asistente (`deploy-vm.sh`) recorre estas fases:
    La contraseña se hashea **SHA-512 con `mkpasswd` vía stdin** (nunca pasa
    por argv ni queda en texto plano en el YAML). Cada clave SSH pegada se
    valida con `ssh-keygen -lf` — una clave truncada o con typo se rechaza en
-   el momento, no cuando la VM ya es inaccesible.
+   el momento, no cuando la VM ya es inaccesible. Se pueden pegar varias claves
+   en una misma línea (p. ej. `clave1 Ana, clave2 Beto`): se separan y se
+   valida cada una.
 7. **Red** — bridge elegido de una tabla con estado, tipo, IP del nodo y
    comentario de la GUI. La lista sale de la API de Proxmox: Linux bridges, OVS
    y vnets SDN, **también los que están sin enlace** (un bridge interno sin
@@ -417,6 +419,17 @@ llegaron a producción:
 
 ```bash
 bash tests/test-vm-description.sh deploy-vm.sh
+```
+
+### `tests/test-claves.sh` — claves SSH y entrada del teclado
+
+Comprueba que varias claves pegadas en una línea se separan y entran todas
+(una rota en medio se ignora sin perder las buenas), y que lo tecleado antes de
+una pregunta se descarta: un Enter de más ya no responde solo la pregunta
+siguiente.
+
+```bash
+bash tests/test-claves.sh deploy-vm.sh
 ```
 
 ### `tests/test-bridges.sh` — detección de bridges
