@@ -74,7 +74,9 @@
 # Cambios 8.13: preg descarta lo tecleado antes de cada pregunta (un Enter de mas
 # respondia solo «Bridge» y el numero escrito iba a la VLAN). Varias claves SSH en una
 # misma linea («clave1 Manuel, clave2 Vicente») se separan y se validan una a una:
-# antes solo entraba la primera y la segunda quedaba como comentario.
+# antes solo entraba la primera y la segunda quedaba como comentario. Y si el bridge no
+# es VLAN-aware y «<puerto>.<vlan>» pasa de 15 caracteres (tarjeta USB enx<MAC>), se avisa
+# al elegir la VLAN: antes la VM se creaba y fallaba al arrancar («name too long»).
 # ==============================================================================
 
 set -Eeuo pipefail
@@ -1057,6 +1059,29 @@ for n in sorted(filas, key=orden):
     return 0
 }
 
+# En un bridge Linux que NO es VLAN-aware, Proxmox pone la VLAN creando la
+# subinterfaz <puerto>.<vlan> (y el bridge vmbrXvY). Linux limita los nombres
+# de interfaz a 15 caracteres: con un puerto de nombre largo (una tarjeta USB
+# se llama enx + su MAC, 15 caracteres) «enx9c69d3a95b83.81» no cabe y la VM
+# falla al arrancar, ya creada. Se comprueba aquí, antes de crear nada.
+vlan_cabe() {
+    local br="$1" vlan="$2" sysnet="${SYS_NET:-/sys/class/net}" p nombre
+    [ "$(cat "$sysnet/$br/bridge/vlan_filtering" 2>/dev/null || echo 0)" = "1" ] && return 0
+    [ -d "$sysnet/$br/brif" ] || return 0
+    for p in "$sysnet/$br/brif/"*; do
+        [ -e "$p" ] || continue
+        p="${p##*/}"
+        case "$p" in tap*|veth*|fwpr*|fwln*) continue ;; esac
+        nombre="${p}.${vlan}"
+        if (( ${#nombre} > 15 )); then
+            echo -e "  ${RED}✖ ${br} no es VLAN-aware: Proxmox crearía la interfaz «${nombre}» (${#nombre} caracteres, Linux admite 15) y la VM no arrancaría.${NC}"
+            echo -e "  ${YELLOW}ℹ Opciones: marca «VLAN aware» en ${br} (Nodo > Sistema > Red > ${br}, y Aplicar configuración), usa otro bridge o deja la VM sin VLAN.${NC}"
+            return 1
+        fi
+    done
+    return 0
+}
+
 ask_network() {
     seccion "Red"
 
@@ -1114,6 +1139,7 @@ ask_network() {
             read -r -p "$(preg "VLAN (1-4094, Enter = sin VLAN)")" VLAN_INPUT
             [[ -z "$VLAN_INPUT" ]] && break
             if [[ "$VLAN_INPUT" =~ ^[0-9]+$ ]] && (( VLAN_INPUT >= 1 && VLAN_INPUT <= 4094 )); then
+                vlan_cabe "$BRIDGE" "$VLAN_INPUT" || continue
                 VLAN_TAG=",tag=${VLAN_INPUT}"
                 break
             fi

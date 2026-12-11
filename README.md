@@ -436,7 +436,9 @@ bash tests/test-claves.sh deploy-vm.sh
 
 Simula la API (`pvesh`), `/sys/class/net` e `ip`: comprueba que un bridge sin
 enlace aparece, que los cambios sin aplicar no salen, el orden natural
-(`vmbr1` antes que `vmbr10`), que Enter elige `vmbr0`, que una vnet SDN no
+(`vmbr1` antes que `vmbr10`), que Enter elige `vmbr0`, que una VLAN cuya
+subinterfaz `<puerto>.<vlan>` pasaría de 15 caracteres en un bridge no
+VLAN-aware se rechaza antes de crear nada, que una vnet SDN no
 pregunta VLAN y el respaldo sin API.
 
 ```bash

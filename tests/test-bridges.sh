@@ -44,7 +44,7 @@ export PATH="$T/bin:$PATH" SYS_NET="$T/sys"
 
 GREEN=""; YELLOW=""; RED=""; BLUE=""; CYAN=""; NC=""
 eval "$(sed -n '/^seccion()/,/^}/p; /^preg()/,/^}/p' "$SRC")"
-eval "$(sed -n '/^list_bridges()/,/^}/p' "$SRC")"
+eval "$(sed -n '/^list_bridges()/,/^}/p; /^vlan_cabe()/,/^}/p' "$SRC")"
 eval "$(sed -n '/^ask_network()/,/^}/p' "$SRC")"
 valid_ipv4() { [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; }
 valid_cidr() { [[ "$1" =~ ^[0-9]+$ ]]; }
@@ -91,6 +91,26 @@ correr '5\n192.0.2.10\n29\n192.0.2.9\n\n\n'
 esperar "info de vnet"                      "es una vnet SDN" "$OUT"
 [ "$BRIDGE" = vnet5 ] && [ -z "$VLAN_TAG" ] && [ "$IPV4_VAL" = 192.0.2.10 ] \
     && ok "vnet5 sin tag; la siguiente respuesta fue la IP" || mal "BRIDGE=$BRIDGE VLAN_TAG=$VLAN_TAG IPV4=$IPV4_VAL"
+
+echo "== vlan_cabe: subinterfaz <puerto>.<vlan> de más de 15 caracteres =="
+puerto() { mkdir -p "$T/sys/$1/brif/$2" "$T/sys/$1/bridge"; echo "$3" > "$T/sys/$1/bridge/vlan_filtering"; }
+puerto vmbr1  enx9c69d3a95b83 0      # tarjeta USB, bridge no VLAN-aware
+puerto vmbr1  tap114i0        0      # los tap de las VMs no cuentan
+puerto vmbr0  enx9c69d3a95b83 1      # mismo puerto, pero VLAN-aware: sin subinterfaz
+puerto vmbr10 eno1            0
+vlan_cabe vmbr1 81 >/dev/null 2>&1 && mal "vmbr1 VLAN 81 debía rechazarse" || ok "vmbr1 (enx… no aware) VLAN 81 rechazada"
+M=$(vlan_cabe vmbr1 81 2>&1 || true)
+esperar "explica el nombre y el límite"     "enx9c69d3a95b83.81» (18 caracteres" "$M"
+esperar "propone marcar VLAN aware"         "VLAN aware" "$M"
+vlan_cabe vmbr0 81 >/dev/null 2>&1 && ok "bridge VLAN-aware: cualquier VLAN vale" || mal "vmbr0 aware rechazada"
+vlan_cabe vmbr10 4094 >/dev/null 2>&1 && ok "eno1.4094 cabe (9 caracteres)" || mal "vmbr10 rechazada"
+vlan_cabe vnet5 81 >/dev/null 2>&1 && ok "sin puertos conocidos: no bloquea" || mal "vnet5 rechazada"
+
+echo "== ask_network: VLAN que no cabe, re-pregunta y se deja sin VLAN =="
+correr '3\n81\n\n192.0.2.10\n29\n192.0.2.9\n\n\n'
+esperar "avisa en la pregunta de VLAN"      "no es VLAN-aware" "$OUT"
+[ "$BRIDGE" = vmbr1 ] && [ -z "$VLAN_TAG" ] && [ "$IPV4_VAL" = 192.0.2.10 ] \
+    && ok "re-preguntó y quedó sin VLAN" || mal "BRIDGE=$BRIDGE VLAN_TAG=$VLAN_TAG IPV4=$IPV4_VAL"
 
 echo "== respaldo sin API (pvesh falla) =="
 printf '#!/bin/bash\nexit 1\n' > "$T/bin/pvesh"
