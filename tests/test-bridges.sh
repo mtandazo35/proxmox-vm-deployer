@@ -43,6 +43,7 @@ chmod +x "$T/bin/"*
 export PATH="$T/bin:$PATH" SYS_NET="$T/sys"
 
 GREEN=""; YELLOW=""; RED=""; BLUE=""; CYAN=""; NC=""
+eval "$(sed -n '/^seccion()/,/^}/p; /^preg()/,/^}/p' "$SRC")"
 eval "$(sed -n '/^list_bridges()/,/^}/p' "$SRC")"
 eval "$(sed -n '/^ask_network()/,/^}/p' "$SRC")"
 valid_ipv4() { [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; }

@@ -1,6 +1,6 @@
 #!/bin/bash
 # ==============================================================================
-# Cloud-Init Proxmox - Instalador Modular V8.10
+# Cloud-Init Proxmox - Instalador Modular V8.11
 # Cambios 8.0: red por MAC fija (OUI Proxmox) en vez de match por driver/nombre
 # Cambios 8.1: set -E + trap EXIT (rollback cubre fallos dentro de funciones),
 # checksum por nombre remoto (Ubuntu nunca se verificaba), validación AUTH_MODE/
@@ -65,12 +65,37 @@
 # bridge interno sin enlace (sin puertos con link o sin VMs encendidas) desaparecia.
 # Una vnet SDN no pregunta VLAN. Resumen y preguntas con formato uniforme (DNS y
 # acceso en el resumen; sin "[OK]" en la pregunta de confirmacion).
+# Cambios 8.11: estilo de pantalla. Cabeceras de seccion en cian negrita con linea
+# (seccion), iconos ✔ ✖ ⚠ ℹ en lugar de [OK]/[ERROR]/[AVISO]/[INFO], progreso con ▸,
+# preguntas «› Etiqueta (defecto):» (preg) y todos los mensajes con la misma sangria.
+# El azul oscuro de antes casi no se leia sobre fondo negro.
 # ==============================================================================
 
 set -Eeuo pipefail
 
 # ==================== GLOBALES Y COLORES ====================
-GREEN='\033[0;32m'; YELLOW='\033[1;33m'; RED='\033[0;31m'; BLUE='\033[0;34m'; CYAN='\033[0;36m'; NC='\033[0m'
+# BLUE es cian en negrita: el azul oscuro (0;34) casi no se leia sobre fondo negro.
+GREEN='\033[0;32m'; YELLOW='\033[1;33m'; RED='\033[1;31m'; BLUE='\033[1;36m'; CYAN='\033[0;36m'; NC='\033[0m'
+BOLD='\033[1m'; DIM='\033[2m'
+
+# Cabecera de seccion: «━━ Titulo ━━━━━» con ancho fijo.
+seccion() {
+    local t="$1" n
+    n=$(( 56 - ${#t} ))
+    (( n < 3 )) && n=3
+    printf "\n${BLUE}━━ %s " "$t"
+    printf '━%.0s' $(seq 1 "$n")
+    printf "${NC}\n"
+}
+
+# Texto de una pregunta para read -p: «  › Etiqueta (defecto): ».
+preg() {
+    if [ -n "${2:-}" ]; then
+        printf "  ${BOLD}›${NC} %s ${DIM}(%s)${NC}: " "$1" "$2"
+    else
+        printf "  ${BOLD}›${NC} %s: " "$1"
+    fi
+}
 
 IMAGE_URL=""; IMAGE_RELPATH=""; IMAGE_NAME=""; FILE_PATH=""; CHECKSUM_URL=""; CHECKSUM_ALGO=""
 STORAGE_IMG=""; STORAGE_SNIP=""; SNIPPET_FULL_PATH=""; SNIP_NEW_CONTENT=""
@@ -87,7 +112,7 @@ SUCCESS=false; ROLLBACK_EXECUTED=false; LOG_FILE=""; NETWORK_YAML_FILE=""; YAML_
 VM_CREATED=false; SNIPPETS_OURS=false
 VM_MAC=""; IMG_MIN_GB="2"; PERMIT_ROOT_LOGIN=""
 IPV6_VAL=""
-VERSION="8.10"
+VERSION="8.11"
 # Los nodos leen la rama 'estable'; master queda para desarrollo. Publicar una
 # version = fusionarla en 'estable' (git push origin <commit>:estable).
 SCRIPT_URL="https://raw.githubusercontent.com/mtandazo35/proxmox-vm-deployer/estable/deploy-vm.sh"
@@ -127,13 +152,13 @@ self_update() {
     [ -f "$self" ] || return 0
     nuevo="${self}.nuevo"
 
-    echo -e "${BLUE}==> Buscando una version mas nueva...${NC}"
+    echo -e "  ${BLUE}▸ Buscando una version mas nueva...${NC}"
     if ! curl -fsSL --max-time 20 "$SCRIPT_URL" -o "$nuevo" 2>/dev/null; then
-        echo -e "${YELLOW}[AVISO] No se pudo consultar GitHub; sigo con la copia local (v${VERSION}).${NC}"
+        echo -e "  ${YELLOW}⚠ No se pudo consultar GitHub; sigo con la copia local (v${VERSION}).${NC}"
         rm -f "$nuevo"; return 0
     fi
     if [ ! -s "$nuevo" ] || ! head -1 "$nuevo" | grep -q "^#!/bin/bash"; then
-        echo -e "${YELLOW}[AVISO] La descarga no parece el script; sigo con la copia local.${NC}"
+        echo -e "  ${YELLOW}⚠ La descarga no parece el script; sigo con la copia local.${NC}"
         rm -f "$nuevo"; return 0
     fi
     # Version publicada = la linea VERSION="..." del fichero descargado. Con sed -E
@@ -142,28 +167,28 @@ self_update() {
     # SIGPIPE de 'head') mataria el script antes de que exista el trap de rollback.
     rv=$(sed -n -E 's/^VERSION="([0-9.]+)".*/\1/p' "$nuevo" 2>/dev/null | head -1 || true)
     if [ -z "$rv" ]; then
-        echo -e "${YELLOW}[AVISO] No pude leer la version de la descarga; NO se instala, sigo con la copia local (v${VERSION}).${NC}"
+        echo -e "  ${YELLOW}⚠ No pude leer la version de la descarga; NO se instala, sigo con la copia local (v${VERSION}).${NC}"
         rm -f "$nuevo"; return 0
     fi
     if [ "$rv" = "$VERSION" ]; then
         rm -f "$nuevo"
-        echo -e "  ${GREEN}[OK] Ya tienes la ultima version (v${VERSION}).${NC}"
+        echo -e "  ${GREEN}✔ Ya tienes la ultima version (v${VERSION}).${NC}"
         return 0
     fi
     # La publicada solo gana si es estrictamente mayor (sort -V: 8.10 > 8.9).
     # Si fuera menor, la copia local es una version de prueba mas nueva: no se baja.
     if [ "$(printf '%s\n' "$VERSION" "$rv" | sort -V | tail -1)" != "$rv" ]; then
-        echo -e "  ${CYAN}[INFO] Tu copia (v${VERSION}) es mas nueva que la publicada (v${rv}); no se baja de version.${NC}"
+        echo -e "  ${CYAN}ℹ Tu copia (v${VERSION}) es mas nueva que la publicada (v${rv}); no se baja de version.${NC}"
         rm -f "$nuevo"; return 0
     fi
     # No instalar algo que no arranca: es la unica copia que tiene el nodo.
     if ! bash -n "$nuevo" 2>/dev/null; then
-        echo -e "${YELLOW}[AVISO] La version de GitHub tiene errores de sintaxis; NO se instala.${NC}"
+        echo -e "  ${YELLOW}⚠ La version de GitHub tiene errores de sintaxis; NO se instala.${NC}"
         rm -f "$nuevo"; return 0
     fi
     cp -a "$self" "${self}.anterior" 2>/dev/null || true
     mv "$nuevo" "$self" && chmod +x "$self"
-    echo -e "  ${GREEN}[OK] Actualizado v${VERSION} -> v${rv}. Reiniciando el script...${NC}\n"
+    echo -e "  ${GREEN}✔ Actualizado v${VERSION} -> v${rv}. Reiniciando el script...${NC}\n"
     export DEPLOY_VM_UPDATED=1
     exec bash "$self" "$@"
 }
@@ -216,7 +241,7 @@ pick_fastest_mirror() {
     if [ $# -eq 1 ]; then echo "$1"; return 0; fi
 
     tmpdir=$(mktemp -d) || { echo "$1"; return 0; }
-    echo -e "\n${BLUE}==> Midiendo mirrors para elegir el más rápido...${NC}" >&2
+    seccion "Midiendo mirrors para elegir el más rápido" >&2
 
     for base in "$@"; do
         (
@@ -243,10 +268,10 @@ pick_fastest_mirror() {
     rm -rf "$tmpdir"
 
     if [ -z "$winner" ]; then
-        echo -e "  ${YELLOW}[AVISO] Ningún mirror respondió a la sonda; se usará el primero de la lista.${NC}" >&2
+        echo -e "  ${YELLOW}⚠ Ningún mirror respondió a la sonda; se usará el primero de la lista.${NC}" >&2
         return 1
     fi
-    echo -e "  ${GREEN}[OK] Mirror elegido: $(echo "$winner" | cut -d/ -f3)${NC}" >&2
+    echo -e "  ${GREEN}✔ Mirror elegido: $(echo "$winner" | cut -d/ -f3)${NC}" >&2
     echo "$winner"
 }
 
@@ -262,7 +287,7 @@ pick_fastest_mirror() {
 # en caché como si fuera una imagen completa.
 download_image() {
     local url="$1" dest="$2"
-    echo -e "${YELLOW}==> Descargando $(basename "$url")...${NC}"
+    echo -e "  ${YELLOW}▸ Descargando $(basename "$url")...${NC}"
     if ! wget -q --show-progress --tries=5 --waitretry=10 --timeout=30 -O "${dest}.part" "$url"; then
         rm -f "${dest}.part"
         return 1
@@ -296,13 +321,13 @@ prune_old_builds() {
         total=$(( total + $(stat -c %s "$f" 2>/dev/null || echo 0) ))
     done < <(cache_builds "$dir" "$base" "$ext")
     if [ ${#old[@]} -eq 0 ]; then return 0; fi
-    echo -e "\n${CYAN}==> Builds antiguas en caché: ${#old[@]} ($(( total / 1048576 )) MB)${NC}"
+    echo -e "\n  ${CYAN}▸ Builds antiguas en caché: ${#old[@]} ($(( total / 1048576 )) MB)${NC}"
     printf "   %s\n" "${old[@]##*/}"
     if [ ! -t 0 ]; then return 0; fi
-    read -r -p "   ¿Borrarlas? [s/N]: " R || R=""
+    read -r -p "$(preg "¿Borrarlas?" "s/N")" R || R=""
     if [[ "${R,,}" =~ ^(s|si|sí|y|yes)$ ]]; then
         rm -f "${old[@]}"
-        echo -e "   ${GREEN}[OK] Liberados $(( total / 1048576 )) MB.${NC}"
+        echo -e "   ${GREEN}✔ Liberados $(( total / 1048576 )) MB.${NC}"
     fi
     return 0
 }
@@ -315,10 +340,10 @@ prune_old_builds() {
 detect_cpu_type() {
     if [ -f /etc/pve/corosync.conf ]; then
         CPU_TYPE="x86-64-v2-AES"
-        echo -e "  ${CYAN}[INFO] Nodo en cluster detectado → cpu=${CPU_TYPE} (portable, compatible con migración en vivo)${NC}"
+        echo -e "  ${CYAN}ℹ Nodo en cluster detectado → cpu=${CPU_TYPE} (portable, compatible con migración en vivo)${NC}"
     else
         CPU_TYPE="host"
-        echo -e "  ${CYAN}[INFO] Nodo standalone detectado → cpu=${CPU_TYPE} (máximo rendimiento)${NC}"
+        echo -e "  ${CYAN}ℹ Nodo standalone detectado → cpu=${CPU_TYPE} (máximo rendimiento)${NC}"
     fi
 }
 
@@ -386,10 +411,10 @@ rollback() {
         exit 1
     fi
 
-    echo -e "\n${RED}[ERROR] CANCELACIÓN/ERROR - Limpiando recursos parciales de la VM ${VMID}...${NC}"
+    echo -e "\n  ${RED}✖ CANCELACIÓN/ERROR - Limpiando recursos parciales de la VM ${VMID}...${NC}"
 
     if [ -n "${LOG_FILE:-}" ] && [ -f "$LOG_FILE" ]; then
-        echo -e "${YELLOW}==> Revisa el archivo de log para ver el error exacto: ${LOG_FILE}${NC}"
+        echo -e "  ${YELLOW}▸ Revisa el archivo de log para ver el error exacto: ${LOG_FILE}${NC}"
     fi
 
     # Solo se destruye lo que creo ESTE script. El VMID se valido libre minutos
@@ -401,9 +426,9 @@ rollback() {
             qm destroy "$VMID" --purge 1 2>/dev/null
         fi
     elif [ "$SNIPPETS_OURS" = true ]; then
-        echo -e "${YELLOW}==> No se creó ninguna VM: no se destruye nada. Se borran solo los snippets generados por este script.${NC}"
+        echo -e "  ${YELLOW}▸ No se creó ninguna VM: no se destruye nada. Se borran solo los snippets generados por este script.${NC}"
     else
-        echo -e "${YELLOW}==> No se creó ninguna VM: no se destruye nada y no se borra ningún archivo.${NC}"
+        echo -e "  ${YELLOW}▸ No se creó ninguna VM: no se destruye nada y no se borra ningún archivo.${NC}"
     fi
     if [ "$SNIPPETS_OURS" = true ]; then
         if [ -n "${YAML_FILE:-}" ] && [ -f "$YAML_FILE" ]; then rm -f "$YAML_FILE"; fi
@@ -425,14 +450,14 @@ select_os_and_download() {
     echo -e "${GREEN}╔════════════════════════════════════════════════════╗${NC}"
     echo -e "${GREEN}║    Cloud-Init Proxmox - Despliegue Automatizado    ║${NC}"
     echo -e "${GREEN}╚════════════════════════════════════════════════════╝${NC}"
-    echo -e "\n${BLUE}==> Sistema operativo${NC}"
+    seccion "Sistema operativo"
     echo "  1) Debian 12 (Bookworm)"
     echo "  2) Debian 13 (Trixie)"
     echo "  3) Ubuntu 20.04 LTS (Focal Fossa)"
     echo "  4) Ubuntu 22.04 LTS (Jammy Jellyfish)"
     echo "  5) Ubuntu 24.04 LTS (Noble Numbat)"
     
-    read -r -p "Opción [1]: " OS_OPT; OS_OPT=${OS_OPT:-1}
+    read -r -p "$(preg "Opción" "1")" OS_OPT; OS_OPT=${OS_OPT:-1}
 
     case "$OS_OPT" in
         1)
@@ -471,7 +496,7 @@ select_os_and_download() {
             OS_TYPE="ubuntu"
             ;;
         *)
-            echo -e "${RED}[ERROR] Opción inválida.${NC}"; exit 1
+            echo -e "  ${RED}✖ Opción inválida.${NC}"; exit 1
             ;;
     esac
 
@@ -511,9 +536,9 @@ select_os_and_download() {
     local LEGACY_PATH="${CACHE_DIR}/${IMAGE_NAME}"
     mkdir -p "$CACHE_DIR"
 
-    echo -e "\n${BLUE}==> Verificando conectividad y caché de imagen...${NC}"
+    seccion "Verificando conectividad y caché de imagen"
     if ! wget -q --spider --timeout=5 "https://8.8.8.8" &>/dev/null && ! ping -c 1 8.8.8.8 &>/dev/null; then
-         echo -e "${RED}[ERROR] Sin conexión a Internet en el nodo Proxmox.${NC}"; exit 1
+         echo -e "  ${RED}✖ Sin conexión a Internet en el nodo Proxmox.${NC}"; exit 1
     fi
 
     # --- Qué build sirve el upstream AHORA, identificada por su checksum ---
@@ -533,15 +558,15 @@ select_os_and_download() {
     if [ -z "$EXPECTED" ]; then
         # Sin sumas no se puede ni identificar ni validar la build: se reutiliza
         # lo que haya en caché antes que bajar a ciegas algo no verificable.
-        echo -e "${YELLOW}[AVISO] No se pudo obtener el archivo de sumas: sin verificación de integridad.${NC}"
+        echo -e "  ${YELLOW}⚠ No se pudo obtener el archivo de sumas: sin verificación de integridad.${NC}"
         FILE_PATH=$(cache_builds "$CACHE_DIR" "$IMG_BASE" "$IMG_EXT" | head -1)
         [ -z "$FILE_PATH" ] && [ -f "$LEGACY_PATH" ] && FILE_PATH="$LEGACY_PATH"
         if [ -n "$FILE_PATH" ]; then
-            echo -e "${GREEN}[OK] Usando la imagen en caché: $(basename "$FILE_PATH")${NC}"
+            echo -e "  ${GREEN}✔ Usando la imagen en caché: $(basename "$FILE_PATH")${NC}"
         else
             FILE_PATH="$LEGACY_PATH"
             download_image "$IMAGE_URL" "$FILE_PATH" || {
-                echo -e "${RED}[ERROR] Falló la descarga. Verifica la red o la URL.${NC}"; exit 1; }
+                echo -e "  ${RED}✖ Falló la descarga. Verifica la red o la URL.${NC}"; exit 1; }
         fi
     else
         FILE_PATH="${CACHE_DIR}/${IMG_BASE}-${EXPECTED:0:12}.${IMG_EXT}"
@@ -550,7 +575,7 @@ select_os_and_download() {
         # con su propio hash. Si resulta ser la build que sirve el upstream ahora,
         # el destino es justo FILE_PATH y no se descarga nada.
         if [ -f "$LEGACY_PATH" ]; then
-            echo -e "${BLUE}==> Reetiquetando la imagen heredada del esquema anterior...${NC}"
+            echo -e "  ${BLUE}▸ Reetiquetando la imagen heredada del esquema anterior...${NC}"
             local LEGACY_SUM
             LEGACY_SUM=$($CHECKSUM_ALGO "$LEGACY_PATH" | awk '{print $1}')
             mv -f "$LEGACY_PATH" "${CACHE_DIR}/${IMG_BASE}-${LEGACY_SUM:0:12}.${IMG_EXT}"
@@ -559,11 +584,11 @@ select_os_and_download() {
         if [ -f "$FILE_PATH" ]; then
             # El nombre lleva el hash de la build, así que recalcularlo valida de
             # paso que el archivo no se corrompió en disco.
-            echo -e "${BLUE}==> Verificando la imagen en caché (${CHECKSUM_ALGO})...${NC}"
+            echo -e "  ${BLUE}▸ Verificando la imagen en caché (${CHECKSUM_ALGO})...${NC}"
             if [ "$($CHECKSUM_ALGO "$FILE_PATH" | awk '{print $1}')" = "$EXPECTED" ]; then
-                echo -e "${GREEN}[OK] La build actual ya está en caché — no hace falta descargar.${NC}"
+                echo -e "  ${GREEN}✔ La build actual ya está en caché — no hace falta descargar.${NC}"
             else
-                echo -e "${YELLOW}[AVISO] La copia en caché está corrupta; se descarga de nuevo.${NC}"
+                echo -e "  ${YELLOW}⚠ La copia en caché está corrupta; se descarga de nuevo.${NC}"
                 rm -f "$FILE_PATH"
             fi
         fi
@@ -578,7 +603,7 @@ select_os_and_download() {
             if [ -n "$OLD_BUILD" ]; then
                 local AGE_DAYS
                 AGE_DAYS=$(( ( $(date +%s) - $(stat -c %Y "$OLD_BUILD") ) / 86400 ))
-                echo -e "\n${YELLOW}[AVISO] El upstream publicó una build más reciente que la que tienes.${NC}"
+                echo -e "\n  ${YELLOW}⚠ El upstream publicó una build más reciente que la que tienes.${NC}"
                 echo -e "   ${CYAN}En caché:${NC} $(basename "$OLD_BUILD")  (${AGE_DAYS} día/s)"
                 echo -e "   ${CYAN}Nueva   :${NC} ${EXPECTED:0:12}…  (~$(remote_size_mb "$IMAGE_URL") MB de descarga)"
                 case "${IMAGE_REFRESH:-ask}" in
@@ -586,7 +611,7 @@ select_os_and_download() {
                     always) USE_CACHE="no" ;;
                     *)
                         local R=""
-                        read -r -p "   ¿Usar la imagen en caché y no descargar? [S/n]: " R || R=""
+                        read -r -p "$(preg "¿Usar la imagen en caché y no descargar?" "S/n")" R || R=""
                         [[ "${R,,}" =~ ^(n|no)$ ]] || USE_CACHE="si"
                         ;;
                 esac
@@ -594,27 +619,27 @@ select_os_and_download() {
 
             if [ "$USE_CACHE" = "si" ]; then
                 FILE_PATH="$OLD_BUILD"
-                echo -e "${GREEN}[OK] Usando la build en caché (cloud-init actualizará los paquetes al arrancar).${NC}"
+                echo -e "  ${GREEN}✔ Usando la build en caché (cloud-init actualizará los paquetes al arrancar).${NC}"
             elif ! download_image "$IMAGE_URL" "$FILE_PATH"; then
                 # Mirror caído: mejor desplegar con la build anterior que abortar.
                 if [ -n "$OLD_BUILD" ]; then
-                    echo -e "${YELLOW}[AVISO] Falló la descarga; se continúa con la build anterior en caché.${NC}"
+                    echo -e "  ${YELLOW}⚠ Falló la descarga; se continúa con la build anterior en caché.${NC}"
                     FILE_PATH="$OLD_BUILD"
                 else
-                    echo -e "${RED}[ERROR] Falló la descarga. Verifica la red o la URL.${NC}"; exit 1
+                    echo -e "  ${RED}✖ Falló la descarga. Verifica la red o la URL.${NC}"; exit 1
                 fi
             else
                 local ACTUAL
                 ACTUAL=$($CHECKSUM_ALGO "$FILE_PATH" | awk '{print $1}')
                 if [ "$EXPECTED" != "$ACTUAL" ]; then
                     # Descarga fresca que no cuadra -> corrupta o alterada
-                    echo -e "${RED}[ERROR] Checksum MISMATCH tras descarga fresca. La imagen puede estar corrupta o alterada.${NC}"
+                    echo -e "  ${RED}✖ Checksum MISMATCH tras descarga fresca. La imagen puede estar corrupta o alterada.${NC}"
                     echo -e "${RED}   Esperado: $EXPECTED${NC}"
                     echo -e "${RED}   Obtenido: $ACTUAL${NC}"
                     rm -f "$FILE_PATH"
                     exit 1
                 fi
-                echo -e "${GREEN}[OK] Checksum OK (${CHECKSUM_ALGO}).${NC}"
+                echo -e "  ${GREEN}✔ Checksum OK (${CHECKSUM_ALGO}).${NC}"
             fi
         fi
     fi
@@ -631,7 +656,7 @@ select_os_and_download() {
             | python3 -c 'import json,sys;print(json.load(sys.stdin)["virtual-size"])' 2>/dev/null || true)
         if [[ "$VSIZE" =~ ^[0-9]+$ ]] && (( VSIZE > 0 )); then
             IMG_MIN_GB=$(( (VSIZE + 1073741823) / 1073741824 ))
-            echo -e "  ${CYAN}[INFO] Disco virtual de la imagen: ${IMG_MIN_GB} GB (mínimo aceptado para la VM)${NC}"
+            echo -e "  ${CYAN}ℹ Disco virtual de la imagen: ${IMG_MIN_GB} GB (mínimo aceptado para la VM)${NC}"
         fi
     fi
 }
@@ -640,11 +665,11 @@ select_os_and_download() {
 # FASE 2: AUTO-SELECCIÓN DE STORAGE PARA IMÁGENES
 # ==============================================================================
 auto_select_image_storage() {
-    echo -e "\n${BLUE}==> Storages disponibles para el Disco Virtual:${NC}"
+    seccion "Storages disponibles para el Disco Virtual"
     mapfile -t STORAGES_IMG < <(pvesm status --content images 2>/dev/null | awk '$3=="active" {print $1}')
     
     if [ ${#STORAGES_IMG[@]} -eq 0 ]; then
-        echo -e "${RED}[ERROR] No hay storages de imágenes activos.${NC}"; exit 1
+        echo -e "  ${RED}✖ No hay storages de imágenes activos.${NC}"; exit 1
     fi
 
     for i in "${!STORAGES_IMG[@]}"; do
@@ -657,28 +682,28 @@ auto_select_image_storage() {
 
     if [ ${#STORAGES_IMG[@]} -eq 1 ]; then
         STORAGE_IMG="${STORAGES_IMG[0]}"
-        echo -e "  ${GREEN}[OK] Storage único seleccionado: ${CYAN}$STORAGE_IMG${NC}"
+        echo -e "  ${GREEN}✔ Storage único seleccionado: ${CYAN}$STORAGE_IMG${NC}"
     else
         while true; do
-            read -r -p "Selecciona storage para disco VM [1]: " IMG_IDX; IMG_IDX=${IMG_IDX:-1}
+            read -r -p "$(preg "Selecciona storage para disco VM" "1")" IMG_IDX; IMG_IDX=${IMG_IDX:-1}
             if [[ "$IMG_IDX" =~ ^[0-9]+$ ]] && (( IMG_IDX >= 1 && IMG_IDX <= ${#STORAGES_IMG[@]} )); then
                 STORAGE_IMG="${STORAGES_IMG[$((IMG_IDX-1))]}"
                 break
             fi
-            echo -e "${RED}[ERROR] Índice inválido. Selecciona un número del 1 al ${#STORAGES_IMG[@]}.${NC}"
+            echo -e "  ${RED}✖ Índice inválido. Selecciona un número del 1 al ${#STORAGES_IMG[@]}.${NC}"
         done
-        echo -e "${GREEN}[OK] Storage seleccionado: ${CYAN}$STORAGE_IMG${NC}"
+        echo -e "  ${GREEN}✔ Storage seleccionado: ${CYAN}$STORAGE_IMG${NC}"
     fi
 
     local ROTA
     ROTA=$(detect_storage_rotational "$STORAGE_IMG") || true
     if [ "$ROTA" = "0" ]; then
         STORAGE_SSD_FLAG=",ssd=1"
-        echo -e "  ${CYAN}[INFO] Medio detectado: SSD/NVMe → ssd=1${NC}"
+        echo -e "  ${CYAN}ℹ Medio detectado: SSD/NVMe → ssd=1${NC}"
     elif [ "$ROTA" = "1" ]; then
-        echo -e "  ${CYAN}[INFO] Medio detectado: HDD rotacional → ssd=1 omitido${NC}"
+        echo -e "  ${CYAN}ℹ Medio detectado: HDD rotacional → ssd=1 omitido${NC}"
     else
-        echo -e "  ${CYAN}[INFO] No se pudo determinar el tipo de medio (storage remoto/red) → ssd=1 omitido${NC}"
+        echo -e "  ${CYAN}ℹ No se pudo determinar el tipo de medio (storage remoto/red) → ssd=1 omitido${NC}"
     fi
 }
 
@@ -686,11 +711,11 @@ auto_select_image_storage() {
 # FASE 3: AUTO-SELECCIÓN DE STORAGE PARA SNIPPETS
 # ==============================================================================
 ask_snippet_storage() {
-    echo -e "\n${BLUE}==> Detectando storage para Snippets/Cloud-Init...${NC}"
+    seccion "Detectando storage para Snippets/Cloud-Init"
     mapfile -t STORAGES_SNIP < <(pvesm status 2>/dev/null | awk '$3=="active" && $2 ~ /^(dir|nfs|cifs|cephfs)$/ {print $1}')
 
     if [ ${#STORAGES_SNIP[@]} -eq 0 ]; then
-        echo -e "${RED}[ERROR] No hay storages tipo dir activos para snippets.${NC}"; exit 1
+        echo -e "  ${RED}✖ No hay storages tipo dir activos para snippets.${NC}"; exit 1
     fi
 
     # Orden de preferencia (NO tomar a ciegas el primero de la lista: en nodos
@@ -719,7 +744,7 @@ ask_snippet_storage() {
 
     if [ ${#TIED[@]} -eq 1 ]; then
         STORAGE_SNIP="${TIED[0]}"
-        echo -e "${GREEN}[OK] Snippets en: ${CYAN}$STORAGE_SNIP${NC}"
+        echo -e "  ${GREEN}✔ Snippets en: ${CYAN}$STORAGE_SNIP${NC}"
     else
         for i in "${!TIED[@]}"; do
             S="${TIED[$i]}"
@@ -727,14 +752,14 @@ ask_snippet_storage() {
             echo "  $((i+1))) ${S} (${S_TYPE})"
         done
         while true; do
-            read -r -p "Selecciona storage para snippets/cloud-init [1]: " SNIP_IDX; SNIP_IDX=${SNIP_IDX:-1}
+            read -r -p "$(preg "Selecciona storage para snippets/cloud-init" "1")" SNIP_IDX; SNIP_IDX=${SNIP_IDX:-1}
             if [[ "$SNIP_IDX" =~ ^[0-9]+$ ]] && (( SNIP_IDX >= 1 && SNIP_IDX <= ${#TIED[@]} )); then
                 STORAGE_SNIP="${TIED[$((SNIP_IDX-1))]}"
                 break
             fi
-            echo -e "${RED}[ERROR] Índice inválido. Selecciona un número del 1 al ${#TIED[@]}.${NC}"
+            echo -e "  ${RED}✖ Índice inválido. Selecciona un número del 1 al ${#TIED[@]}.${NC}"
         done
-        echo -e "${GREEN}[OK] Snippets en: ${CYAN}$STORAGE_SNIP${NC}"
+        echo -e "  ${GREEN}✔ Snippets en: ${CYAN}$STORAGE_SNIP${NC}"
     fi
 
     # Habilitar snippets PRESERVANDO el content real del storage. El content
@@ -752,11 +777,11 @@ ask_snippet_storage() {
     if [ -n "$CURRENT_CONTENT" ]; then
         if [[ ",${CURRENT_CONTENT}," != *",snippets,"* ]]; then
             SNIP_NEW_CONTENT="${CURRENT_CONTENT},snippets"
-            echo -e "${CYAN}==> Se habilitarán los snippets en $STORAGE_SNIP al confirmar el despliegue (preservando: ${CURRENT_CONTENT}).${NC}"
+            echo -e "  ${CYAN}▸ Se habilitarán los snippets en $STORAGE_SNIP al confirmar el despliegue (preservando: ${CURRENT_CONTENT}).${NC}"
         fi
     else
         # No se pudo leer el content: NO tocar la config del storage.
-        echo -e "${YELLOW}[AVISO] No se pudo leer el content de ${STORAGE_SNIP}; si 'snippets' no está habilitado, actívalo manualmente (Datacenter → Storage).${NC}"
+        echo -e "  ${YELLOW}⚠ No se pudo leer el content de ${STORAGE_SNIP}; si 'snippets' no está habilitado, actívalo manualmente (Datacenter → Storage).${NC}"
     fi
 
     local SNIP_BASE
@@ -771,7 +796,7 @@ ask_snippet_storage() {
 # el storage (si faltaba) y crear el directorio. Se llama tras confirm_deployment.
 apply_snippet_storage() {
     if [ -n "$SNIP_NEW_CONTENT" ]; then
-        echo -e "${CYAN}==> Habilitando snippets en $STORAGE_SNIP (content: ${SNIP_NEW_CONTENT})...${NC}"
+        echo -e "  ${CYAN}▸ Habilitando snippets en $STORAGE_SNIP (content: ${SNIP_NEW_CONTENT})...${NC}"
         pvesm set "$STORAGE_SNIP" --content "$SNIP_NEW_CONTENT" || true
     fi
     mkdir -p "$SNIPPET_FULL_PATH"
@@ -781,16 +806,16 @@ apply_snippet_storage() {
 # FASE 4: DIMENSIONAMIENTO E IDENTIDAD
 # ==============================================================================
 ask_vmid_and_name() {
-    echo -e "\n${BLUE}==> Identificación de la VM${NC}"
+    seccion "Identificación de la VM"
     while true; do
         PROXIMO_ID=$(pvesh get /cluster/nextid 2>/dev/null || echo "100")
-        read -r -p "ID VM [$PROXIMO_ID]: " INPUT_VMID
+        read -r -p "$(preg "ID VM" "$PROXIMO_ID")" INPUT_VMID
         VMID=${INPUT_VMID:-$PROXIMO_ID}
         
         if ! [[ "$VMID" =~ ^[0-9]+$ ]] || [ "$VMID" -lt 100 ]; then
-            echo -e "${RED}[ERROR] El ID debe ser un número ≥ 100.${NC}"
+            echo -e "  ${RED}✖ El ID debe ser un número ≥ 100.${NC}"
         elif vmid_exists "$VMID"; then
-            echo -e "${RED}[ERROR] El ID $VMID ya existe en el cluster (VM o CT, puede estar en otro nodo). Elige otro.${NC}"
+            echo -e "  ${RED}✖ El ID $VMID ya existe en el cluster (VM o CT, puede estar en otro nodo). Elige otro.${NC}"
         else
             break
         fi
@@ -802,11 +827,11 @@ ask_vmid_and_name() {
     LOG_FILE="/var/log/proxmox-deploy/deploy_VM${VMID}_$(date +%Y%m%d-%H%M%S).log"
 
     while true; do
-        read -r -p "Nombre VM (ej. webserver-01): " NOMBRE
+        read -r -p "$(preg "Nombre VM (ej. webserver-01)")" NOMBRE
         if [[ -z "$NOMBRE" ]]; then
-            echo -e "${RED}[ERROR] El nombre es obligatorio.${NC}"
+            echo -e "  ${RED}✖ El nombre es obligatorio.${NC}"
         elif ! [[ "$NOMBRE" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$ ]]; then
-            echo -e "${RED}[ERROR] Nombre inválido. Usa solo letras, dígitos y '-' (1-63 chars, sin empezar/terminar con '-').${NC}"
+            echo -e "  ${RED}✖ Nombre inválido. Usa solo letras, dígitos y '-' (1-63 chars, sin empezar/terminar con '-').${NC}"
         else
             break
         fi
@@ -814,31 +839,31 @@ ask_vmid_and_name() {
 }
 
 ask_resources() {
-    echo -e "\n${BLUE}==> Recursos${NC}"
+    seccion "Recursos"
     
     while true; do
-        read -r -p "RAM MB [2048]: " RAM; RAM=${RAM:-2048}
-        [[ "$RAM" =~ ^[0-9]+$ ]] && (( RAM >= 512 )) && break || echo -e "${RED}[ERROR] RAM inválida (mínimo 512)${NC}"
+        read -r -p "$(preg "RAM MB" "2048")" RAM; RAM=${RAM:-2048}
+        [[ "$RAM" =~ ^[0-9]+$ ]] && (( RAM >= 512 )) && break || echo -e "  ${RED}✖ RAM inválida (mínimo 512)${NC}"
     done
     
     while true; do
-        read -r -p "CPU cores [2]: " CPU; CPU=${CPU:-2}
-        [[ "$CPU" =~ ^[0-9]+$ ]] && (( CPU >= 1 )) && break || echo -e "${RED}[ERROR] CPU inválida (mínimo 1)${NC}"
+        read -r -p "$(preg "CPU cores" "2")" CPU; CPU=${CPU:-2}
+        [[ "$CPU" =~ ^[0-9]+$ ]] && (( CPU >= 1 )) && break || echo -e "  ${RED}✖ CPU inválida (mínimo 1)${NC}"
     done
     
     while true; do
-        read -r -p "Disco GB [20]: " DISK; DISK=${DISK:-20}
+        read -r -p "$(preg "Disco GB" "20")" DISK; DISK=${DISK:-20}
         # Mínimo = tamaño virtual de la imagen (qm resize no puede encoger)
-        [[ "$DISK" =~ ^[0-9]+$ ]] && (( DISK >= IMG_MIN_GB )) || { echo -e "${RED}[ERROR] Disco mínimo ${IMG_MIN_GB}GB (la imagen ${IMAGE_NAME} no se puede encoger)${NC}"; continue; }
+        [[ "$DISK" =~ ^[0-9]+$ ]] && (( DISK >= IMG_MIN_GB )) || { echo -e "  ${RED}✖ Disco mínimo ${IMG_MIN_GB}GB (la imagen ${IMAGE_NAME} no se puede encoger)${NC}"; continue; }
 
         local AVAIL_KB=$(pvesm status | awk -v s="$STORAGE_IMG" '$1==s {print $6}')
         if [[ -z "$AVAIL_KB" ]]; then break; fi
         local AVAIL_GB=$(( AVAIL_KB / 1048576 ))
 
         if (( DISK > AVAIL_GB )); then
-            echo -e "${RED}[ERROR] Espacio insuficiente. Pediste ${DISK}GB pero solo hay ${AVAIL_GB}GB libres en $STORAGE_IMG.${NC}"
+            echo -e "  ${RED}✖ Espacio insuficiente. Pediste ${DISK}GB pero solo hay ${AVAIL_GB}GB libres en $STORAGE_IMG.${NC}"
         else
-            echo -e "${GREEN}[OK] Recursos verificados correctamente.${NC}"
+            echo -e "  ${GREEN}✔ Recursos verificados correctamente.${NC}"
             break
         fi
     done
@@ -848,30 +873,30 @@ ask_resources() {
 # FASE 5: AUTENTICACIÓN
 # ==============================================================================
 ask_auth_mode() {
-    echo -e "\n${BLUE}==> Autenticación${NC}"
+    seccion "Autenticación"
     echo "  1) Solo root + contraseña"
     echo "  2) Solo clave SSH"
     echo "  3) SSH + contraseña root (recomendado)"
     # Validar: un typo aquí (ej. "4") dejaba una VM SIN password y SIN claves
     # — completamente inaccesible, incluso por consola serial.
     while true; do
-        read -r -p "Opción [3]: " AUTH_MODE; AUTH_MODE=${AUTH_MODE:-3}
+        read -r -p "$(preg "Opción" "3")" AUTH_MODE; AUTH_MODE=${AUTH_MODE:-3}
         [[ "$AUTH_MODE" =~ ^[123]$ ]] && break
-        echo -e "${RED}[ERROR] Opción inválida. Debe ser 1, 2 o 3.${NC}"
+        echo -e "  ${RED}✖ Opción inválida. Debe ser 1, 2 o 3.${NC}"
     done
 
     if [[ "$AUTH_MODE" == "1" ]] || [[ "$AUTH_MODE" == "3" ]]; then
         while true; do
-            read -r -s -p "Password root: " PASS1; echo
-            read -r -s -p "Confirma: " PASS2; echo
+            read -r -s -p "$(preg "Password root")" PASS1; echo
+            read -r -s -p "$(preg "Confirma")" PASS2; echo
             [[ "$PASS1" == "$PASS2" && -n "$PASS1" ]] && break
-            echo -e "${RED}[ERROR] Las contraseñas no coinciden${NC}"
+            echo -e "  ${RED}✖ Las contraseñas no coinciden${NC}"
         done
 
         if ! command -v mkpasswd >/dev/null 2>&1; then
-            echo -e "${YELLOW}==> mkpasswd no encontrado, instalando paquete 'whois'...${NC}"
+            echo -e "  ${YELLOW}▸ mkpasswd no encontrado, instalando paquete 'whois'...${NC}"
             DEBIAN_FRONTEND=noninteractive apt-get install -y -qq whois >/dev/null 2>&1 || {
-                echo -e "${RED}[ERROR] No se pudo instalar 'whois' (requerido para hashear el password).${NC}"
+                echo -e "  ${RED}✖ No se pudo instalar 'whois' (requerido para hashear el password).${NC}"
                 echo -e "${RED}   Ejecuta: apt-get install whois   y reintenta.${NC}"
                 unset PASS1 PASS2
                 exit 1
@@ -881,9 +906,9 @@ ask_auth_mode() {
         ROOT_PASS_HASH=$(mkpasswd --method=sha-512 --stdin <<< "$PASS1")
         unset PASS1 PASS2
         if [[ "$ROOT_PASS_HASH" != \$6\$* ]]; then
-            echo -e "${RED}[ERROR] mkpasswd falló generando hash SHA-512.${NC}"; exit 1
+            echo -e "  ${RED}✖ mkpasswd falló generando hash SHA-512.${NC}"; exit 1
         fi
-        echo -e "${GREEN}[OK] Contraseña encriptada exitosamente (SHA-512).${NC}"
+        echo -e "  ${GREEN}✔ Contraseña encriptada exitosamente (SHA-512).${NC}"
         SSH_PWAUTH="true"
         SSHD_PASSWORD_AUTH="yes"
     fi
@@ -896,13 +921,13 @@ ask_auth_mode() {
             # Validar formato: una clave truncada/typo en modo 2 = VM inaccesible
             if ssh-keygen -lf /dev/stdin <<< "$line" >/dev/null 2>&1; then
                 SSH_KEYS+=("$line")
-                echo -e "  ${GREEN}[OK] Clave válida agregada (${#SSH_KEYS[@]}).${NC}"
+                echo -e "  ${GREEN}✔ Clave válida agregada (${#SSH_KEYS[@]}).${NC}"
             else
-                echo -e "  ${RED}[ERROR] No parece una clave pública SSH válida — ignorada. Pega otra o Enter para terminar.${NC}"
+                echo -e "  ${RED}✖ No parece una clave pública SSH válida — ignorada. Pega otra o Enter para terminar.${NC}"
             fi
         done
         if [[ "$AUTH_MODE" == "2" && ${#SSH_KEYS[@]} -eq 0 ]]; then
-            echo -e "${RED}[ERROR] Modo 'solo clave SSH' requiere al menos una clave. Abortando.${NC}"
+            echo -e "  ${RED}✖ Modo 'solo clave SSH' requiere al menos una clave. Abortando.${NC}"
             exit 1
         fi
     fi
@@ -1003,7 +1028,7 @@ for n in sorted(filas, key=orden):
 }
 
 ask_network() {
-    echo -e "\n${BLUE}==> Red${NC}"
+    seccion "Red"
 
     local n e t ip c k i def_idx=1 col_e
     BRIDGES=(); BR_ESTADO=(); BR_TIPO=(); BR_IP=(); BR_NOTA=(); BR_CLASE=()
@@ -1013,7 +1038,7 @@ ask_network() {
         BR_IP+=("$ip"); BR_NOTA+=("$c"); BR_CLASE+=("$k")
     done < <(list_bridges)
     if [ ${#BRIDGES[@]} -eq 0 ]; then
-        echo -e "${RED}[ERROR] No se encontró ningún bridge en este nodo (créalo en Nodo > Sistema > Red).${NC}"
+        echo -e "  ${RED}✖ No se encontró ningún bridge en este nodo (créalo en Nodo > Sistema > Red).${NC}"
         exit 1
     fi
 
@@ -1033,67 +1058,67 @@ ask_network() {
 
     if [ ${#BRIDGES[@]} -eq 1 ]; then
         i=0
-        echo -e "  ${GREEN}[OK] Bridge único detectado: ${CYAN}${BRIDGES[0]}${NC}"
+        echo -e "  ${GREEN}✔ Bridge único detectado: ${CYAN}${BRIDGES[0]}${NC}"
     else
         while true; do
-            read -r -p "Bridge [${def_idx}]: " BR_IDX
+            read -r -p "$(preg "Bridge" "${def_idx}")" BR_IDX
             BR_IDX=${BR_IDX:-$def_idx}
             if [[ "$BR_IDX" =~ ^[0-9]+$ ]] && (( BR_IDX >= 1 && BR_IDX <= ${#BRIDGES[@]} )); then
                 i=$((BR_IDX-1))
                 break
             fi
-            echo -e "${RED}[ERROR] Elige un número del 1 al ${#BRIDGES[@]}.${NC}"
+            echo -e "  ${RED}✖ Elige un número del 1 al ${#BRIDGES[@]}.${NC}"
         done
     fi
     BRIDGE="${BRIDGES[$i]}"
     case "${BR_ESTADO[$i]}" in
-        apagado)      echo -e "  ${YELLOW}[AVISO] ${BRIDGE} está apagado: la VM no tendrá red hasta que lo levantes (ifup ${BRIDGE}).${NC}" ;;
-        "sin enlace") echo -e "  ${YELLOW}[AVISO] ${BRIDGE} no tiene enlace ahora (ningún puerto con link ni VM encendida). Si debía tener salida, revisa sus puertos.${NC}" ;;
+        apagado)      echo -e "  ${YELLOW}⚠ ${BRIDGE} está apagado: la VM no tendrá red hasta que lo levantes (ifup ${BRIDGE}).${NC}" ;;
+        "sin enlace") echo -e "  ${YELLOW}⚠ ${BRIDGE} no tiene enlace ahora (ningún puerto con link ni VM encendida). Si debía tener salida, revisa sus puertos.${NC}" ;;
     esac
 
     if [ "${BR_CLASE[$i]}" = "vnet" ]; then
         # En una vnet SDN la VLAN la pone la zona; un tag en la NIC sobra o choca.
-        echo -e "  ${CYAN}[INFO] ${BRIDGE} es una vnet SDN: la VLAN la define la zona, no se pregunta.${NC}"
+        echo -e "  ${CYAN}ℹ ${BRIDGE} es una vnet SDN: la VLAN la define la zona, no se pregunta.${NC}"
     else
         while true; do
-            read -r -p "VLAN (1-4094, Enter = sin VLAN): " VLAN_INPUT
+            read -r -p "$(preg "VLAN (1-4094, Enter = sin VLAN)")" VLAN_INPUT
             [[ -z "$VLAN_INPUT" ]] && break
             if [[ "$VLAN_INPUT" =~ ^[0-9]+$ ]] && (( VLAN_INPUT >= 1 && VLAN_INPUT <= 4094 )); then
                 VLAN_TAG=",tag=${VLAN_INPUT}"
                 break
             fi
-            echo -e "${RED}[ERROR] VLAN inválida (debe ser entre 1 y 4094)${NC}"
+            echo -e "  ${RED}✖ VLAN inválida (debe ser entre 1 y 4094)${NC}"
         done
     fi
 
-    echo -e "\n${BLUE}==> IPv4${NC}"
+    seccion "IPv4"
     while true; do
-        read -r -p "IP de la VM (ej. 192.0.2.10): " IPV4_VAL
-        if valid_ipv4 "$IPV4_VAL"; then break; else echo -e "${RED}[ERROR] IPv4 inválida${NC}"; fi
+        read -r -p "$(preg "IP de la VM (ej. 192.0.2.10)")" IPV4_VAL
+        if valid_ipv4 "$IPV4_VAL"; then break; else echo -e "  ${RED}✖ IPv4 inválida${NC}"; fi
     done
 
     while true; do
-        read -r -p "Máscara CIDR [24]: " IPV4_CIDR; IPV4_CIDR=${IPV4_CIDR:-24}
-        if valid_cidr "$IPV4_CIDR"; then break; else echo -e "${RED}[ERROR] CIDR inválido${NC}"; fi
+        read -r -p "$(preg "Máscara CIDR" "24")" IPV4_CIDR; IPV4_CIDR=${IPV4_CIDR:-24}
+        if valid_cidr "$IPV4_CIDR"; then break; else echo -e "  ${RED}✖ CIDR inválido${NC}"; fi
     done
 
     while true; do
-        read -r -p "Gateway: " GW_IPV4
-        if valid_ipv4 "$GW_IPV4"; then break; else echo -e "${RED}[ERROR] Gateway IPv4 inválido${NC}"; fi
+        read -r -p "$(preg "Gateway")" GW_IPV4
+        if valid_ipv4 "$GW_IPV4"; then break; else echo -e "  ${RED}✖ Gateway IPv4 inválido${NC}"; fi
     done
 
-    echo -e "\n${BLUE}==> IPv6 (opcional, Enter para omitir)${NC}"
+    seccion "IPv6 (opcional, Enter para omitir)"
     while true; do
-        read -r -p "IPv6/prefijo (ej. 2001:db8::a/64): " IPV6_VAL
+        read -r -p "$(preg "IPv6/prefijo (ej. 2001:db8::a/64)")" IPV6_VAL
         [[ -z "$IPV6_VAL" ]] && break
         valid_ipv6_cidr "$IPV6_VAL" && break
-        echo -e "${RED}[ERROR] IPv6/prefijo inválido (formato esperado dirección/prefijo, ej. 2001:db8::a/64)${NC}"
+        echo -e "  ${RED}✖ IPv6/prefijo inválido (formato esperado dirección/prefijo, ej. 2001:db8::a/64)${NC}"
     done
     if [[ -n "$IPV6_VAL" ]]; then
         while true; do
-            read -r -p "Gateway IPv6: " GW_IPV6
+            read -r -p "$(preg "Gateway IPv6")" GW_IPV6
             valid_ipv6_addr "$GW_IPV6" && break
-            echo -e "${RED}[ERROR] Gateway IPv6 inválido${NC}"
+            echo -e "  ${RED}✖ Gateway IPv6 inválido${NC}"
         done
         IPV6_CONFIGURED=true
     fi
@@ -1108,13 +1133,13 @@ ask_network() {
     # texto arbitrario rompería la resolución del guest en silencio.
     local ns dns_ok
     while true; do
-        read -r -p "DNS [$DEFAULT_DNS]: " DNS_INPUT
+        read -r -p "$(preg "DNS" "$DEFAULT_DNS")" DNS_INPUT
         DNS_SERVERS=${DNS_INPUT:-$DEFAULT_DNS}
         dns_ok=true
         for ns in $DNS_SERVERS; do
             if ! valid_ipv4 "$ns" && ! valid_ipv6_addr "$ns"; then
                 dns_ok=false
-                echo -e "${RED}[ERROR] '$ns' no es una IP válida (separa varios DNS con espacios)${NC}"
+                echo -e "  ${RED}✖ '$ns' no es una IP válida (separa varios DNS con espacios)${NC}"
                 break
             fi
         done
@@ -1131,7 +1156,7 @@ ask_network() {
     while : ; do
         VM_MAC=$(printf 'bc:24:11:%02x:%02x:%02x' $((RANDOM%256)) $((RANDOM%256)) $((RANDOM%256)))
         grep -riqs "$VM_MAC" /etc/pve/nodes/*/qemu-server/ /etc/pve/nodes/*/lxc/ 2>/dev/null || break
-        echo -e "  ${YELLOW}[AVISO] MAC ${VM_MAC} ya usada por otra VM/CT — regenerando...${NC}"
+        echo -e "  ${YELLOW}⚠ MAC ${VM_MAC} ya usada por otra VM/CT — regenerando...${NC}"
     done
 }
 
@@ -1139,9 +1164,7 @@ ask_network() {
 # FASE 7: CONFIRMACIÓN
 # ==============================================================================
 confirm_deployment() {
-    echo -e "\n${CYAN}╔════════════════════════════════════════════════════╗${NC}"
-    echo -e "${CYAN}║                    RESUMEN VM                      ║${NC}"
-    echo -e "${CYAN}╚════════════════════════════════════════════════════╝${NC}"
+    seccion "Resumen de la VM"
     local acceso red
     case "$AUTH_MODE" in
         1) acceso="contraseña root" ;;
@@ -1163,7 +1186,7 @@ confirm_deployment() {
     fila "Acceso"   "$acceso"
     echo
 
-    read -r -p "¿Desplegar la VM ahora? [s/N]: " CONFIRM
+    read -r -p "$(preg "¿Desplegar la VM ahora?" "s/N")" CONFIRM
 
     case "${CONFIRM,,}" in
         s|si|sí) ;;
@@ -1182,7 +1205,7 @@ confirm_deployment() {
 # FASE 8: GENERACIÓN YAML
 # ==============================================================================
 generate_yaml() {
-    echo -e "\n${BLUE}==> Generando archivo de configuración Cloud-Init (${OS_TYPE})...${NC}"
+    seccion "Generando archivo de configuración Cloud-Init (${OS_TYPE})"
 
     ( umask 077 && : > "$YAML_FILE" )
 
@@ -1427,9 +1450,9 @@ EOF
     # (abortar) — antes un python3 sin python3-yaml abortaba con falso error.
     if command -v python3 >/dev/null && python3 -c "import yaml" 2>/dev/null; then
         if python3 -c "import yaml; yaml.safe_load(open('${YAML_FILE}'))" 2>/dev/null; then
-            echo -e "  ${GREEN}[OK] YAML generado y validado correctamente por Python.${NC}"
+            echo -e "  ${GREEN}✔ YAML generado y validado correctamente por Python.${NC}"
         else
-            echo -e "${RED}[ERROR] El YAML generado tiene errores de sintaxis.${NC}"; exit 1
+            echo -e "  ${RED}✖ El YAML generado tiene errores de sintaxis.${NC}"; exit 1
         fi
     fi
 }
@@ -1451,11 +1474,11 @@ net_snippet_needed() {
 generate_network_yaml() {
     if ! net_snippet_needed; then
         NETWORK_YAML_FILE=""
-        echo -e "\n${GREEN}[OK] Red estandar: se usa la config nativa de Proxmox${NC}"
+        echo -e "\n  ${GREEN}✔ Red estandar: se usa la config nativa de Proxmox${NC}"
         echo -e "     (sin snippet -> la pestana Cloud-Init del panel SI funciona)"
         return 0
     fi
-    echo -e "\n${BLUE}==> Generando network-config v2 para Cloud-Init...${NC}"
+    seccion "Generando network-config v2 para Cloud-Init"
     local WHY=""
     if [ "$IPV4_CIDR" -eq 32 ]; then WHY="/32 on-link"; fi
     if [ "$IPV6_CONFIGURED" = true ]; then
@@ -1470,7 +1493,7 @@ generate_network_yaml() {
     local ONLINK_FLAG=""
     if [ "$IPV4_CIDR" -eq 32 ]; then
         ONLINK_FLAG="        on-link: true"
-        echo -e "  ${YELLOW}[AVISO] Detectada máscara /32: activando on-link para gateway${NC}"
+        echo -e "  ${YELLOW}⚠ Detectada máscara /32: activando on-link para gateway${NC}"
     fi
 
     cat > "$NETWORK_YAML_FILE" << NETEOF
@@ -1518,7 +1541,7 @@ NETEOF
 NETEOF
     fi
 
-    echo -e "  ${GREEN}[OK] Network-config v2 generado correctamente.${NC}"
+    echo -e "  ${GREEN}✔ Network-config v2 generado correctamente.${NC}"
 }
 
 # FASE 9: DESPLIEGUE CON SISTEMA DE LOGS
@@ -1536,8 +1559,8 @@ except Exception: pass' 2>/dev/null || true
 }
 
 deploy_vm() {
-    echo -e "\n${YELLOW}==> Desplegando VM ${VMID} en Proxmox...${NC}"
-    echo -e "${CYAN}==> Guardando log de ejecución en: ${LOG_FILE}${NC}"
+    seccion "Desplegando VM ${VMID} en Proxmox"
+    echo -e "  ${CYAN}▸ Guardando log de ejecución en: ${LOG_FILE}${NC}"
 
     echo "==========================================================" > "$LOG_FILE"
     echo "  LOG DE DESPLIEGUE PROXMOX - VM $VMID - $(date)" >> "$LOG_FILE"
@@ -1658,7 +1681,7 @@ ${IP_CHANGE_NOTE}
     # primer arranque disparaba el trap INT -> `qm destroy --purge` de una VM sana.
     SUCCESS=true
 
-    echo -e "\n${BLUE}==> Esperando a que cloud-init termine dentro de la VM...${NC}"
+    seccion "Esperando a que cloud-init termine dentro de la VM"
     echo -e "    (el apt upgrade del primer arranque tarda varios minutos, mas en disco HDD)"
     # El guest agent se instala en la fase de paquetes, DESPUES del apt upgrade,
     # asi que su primer ping NO significa que cloud-init haya terminado: faltan
@@ -1669,14 +1692,14 @@ ${IP_CHANGE_NOTE}
     local WAIT_MAX=900 WAITED=0 BOOT0="" CI="" REBOOTED=false b="" R=0 MARCA="" NO_REBOOT=false
     while (( WAITED < WAIT_MAX )); do
         if qm guest cmd "$VMID" ping &>/dev/null; then
-            echo -e "\n  ${GREEN}[OK] Guest Agent activo tras ${WAITED}s.${NC}"
+            echo -e "\n  ${GREEN}✔ Guest Agent activo tras ${WAITED}s.${NC}"
             break
         fi
         sleep 5; WAITED=$((WAITED+5)); printf "."
     done
 
     if (( WAITED >= WAIT_MAX )); then
-        echo -e "\n${YELLOW}[AVISO] Guest Agent no respondió en ${WAIT_MAX}s. La VM arrancó pero revisa cloud-init manualmente.${NC}"
+        echo -e "\n  ${YELLOW}⚠ Guest Agent no respondió en ${WAIT_MAX}s. La VM arrancó pero revisa cloud-init manualmente.${NC}"
     else
         BOOT0=$(guest_sh "$VMID" 'cat /proc/sys/kernel/random/boot_id')
         while (( WAITED < WAIT_MAX )); do
@@ -1693,9 +1716,9 @@ ${IP_CHANGE_NOTE}
         done
 
         case "$CI" in
-            done)             echo -e "\n  ${GREEN}[OK] cloud-init terminó tras ${WAITED}s.${NC}" ;;
-            error|degraded*)  echo -e "\n  ${YELLOW}[AVISO] cloud-init terminó con errores (${CI}). Revisa /var/log/cloud-init-output.log en la VM.${NC}" ;;
-            *)                echo -e "\n  ${YELLOW}[AVISO] cloud-init no terminó en ${WAIT_MAX}s (estado: ${CI:-desconocido}).${NC}" ;;
+            done)             echo -e "\n  ${GREEN}✔ cloud-init terminó tras ${WAITED}s.${NC}" ;;
+            error|degraded*)  echo -e "\n  ${YELLOW}⚠ cloud-init terminó con errores (${CI}). Revisa /var/log/cloud-init-output.log en la VM.${NC}" ;;
+            *)                echo -e "\n  ${YELLOW}⚠ cloud-init no terminó en ${WAIT_MAX}s (estado: ${CI:-desconocido}).${NC}" ;;
         esac
 
         # 3) reinicio por kernel (power_state del user-data). Si el agente ya no
@@ -1707,9 +1730,9 @@ ${IP_CHANGE_NOTE}
             MARCA=$(guest_sh "$VMID" 'test -f /run/deploy-reboot-required && echo y')
             if [ -n "$MARCA" ] || ! qm guest cmd "$VMID" ping &>/dev/null; then
                 if [ -n "$MARCA" ]; then
-                    echo -e "${BLUE}==> El upgrade cambió el kernel: la VM se reinicia para cargarlo...${NC}"
+                    echo -e "  ${BLUE}▸ El upgrade cambió el kernel: la VM se reinicia para cargarlo...${NC}"
                 else
-                    echo -e "${BLUE}==> El agente no responde: se comprueba si la VM se está reiniciando...${NC}"
+                    echo -e "  ${BLUE}▸ El agente no responde: se comprueba si la VM se está reiniciando...${NC}"
                 fi
                 while (( R < 300 )); do
                     b=$(guest_sh "$VMID" 'cat /proc/sys/kernel/random/boot_id')
@@ -1723,24 +1746,24 @@ ${IP_CHANGE_NOTE}
                     sleep 5; R=$((R+5)); printf "."
                 done
                 if [ "$REBOOTED" = false ] && [ "$NO_REBOOT" = false ]; then
-                    echo -e "\n  ${YELLOW}[AVISO] La VM no volvió del reinicio en 300s; revisa la consola (qm terminal ${VMID}).${NC}"
+                    echo -e "\n  ${YELLOW}⚠ La VM no volvió del reinicio en 300s; revisa la consola (qm terminal ${VMID}).${NC}"
                 fi
             fi
         fi
         if [ "$REBOOTED" = true ]; then
-            echo -e "\n  ${GREEN}[OK] VM reiniciada; kernel en marcha: $(guest_sh "$VMID" 'uname -r')${NC}"
+            echo -e "\n  ${GREEN}✔ VM reiniciada; kernel en marcha: $(guest_sh "$VMID" 'uname -r')${NC}"
         fi
     fi
 
     echo -e "\n${GREEN}╔════════════════════════════════════════════════════╗${NC}"
-    echo -e "${GREEN}║ [OK] VM ${VMID} creada y arrancada exitosamente       ║${NC}"
+    echo -e "${GREEN}║ ✔ VM ${VMID} creada y arrancada exitosamente       ║${NC}"
     echo -e "${GREEN}╚════════════════════════════════════════════════════╝${NC}"
     echo -e "${CYAN}Terminal : qm terminal ${VMID}"
     echo -e "${CYAN}Acceso   : ssh root@${IPV4_VAL}"
     echo -e "${CYAN}Log      : ${LOG_FILE}${NC}\n"
 
     if net_snippet_needed; then
-        echo -e "${YELLOW}[AVISO] Esta VM lleva snippet de red (lo exige su /32 o su IPv6), asi que${NC}"
+        echo -e "  ${YELLOW}⚠ Esta VM lleva snippet de red (lo exige su /32 o su IPv6), asi que${NC}"
         echo -e "${YELLOW}        la pestana Cloud-Init del panel NO le aplica la IP.${NC}"
         echo -e "${YELLOW}        Para cambiarla:  $0 --cambiar-ip ${VMID}${NC}\n"
     else
@@ -1802,12 +1825,12 @@ change_ip_rollback() {
     local rc=$?
     [ "$rc" -eq 0 ] && return 0
     set +e
-    echo -e "\n${RED}[ERROR] Fallo al cambiar la IP.${NC}"
+    echo -e "\n  ${RED}✖ Fallo al cambiar la IP.${NC}"
     if [ -n "$CHIP_BACKUP" ] && [ -f "$CHIP_BACKUP" ]; then
         tar xzf "$CHIP_BACKUP" -C / 2>/dev/null \
-            && echo -e "${YELLOW}==> Snippets restaurados desde ${CHIP_BACKUP}${NC}"
+            && echo -e "  ${YELLOW}▸ Snippets restaurados desde ${CHIP_BACKUP}${NC}"
     fi
-    echo -e "${YELLOW}==> La VM NO se ha destruido. Revisa y reintenta.${NC}"
+    echo -e "  ${YELLOW}▸ La VM NO se ha destruido. Revisa y reintenta.${NC}"
     exit 1
 }
 
@@ -1822,7 +1845,7 @@ change_ip_rollback() {
 strip_netplan_override() {
     local f="$1" tmp fallo=""
     if ! tmp=$(mktemp "${f}.XXXXXX" 2>/dev/null); then
-        echo -e "${RED}[ERROR] No se pudo crear un temporal junto a ${f}.${NC}"
+        echo -e "  ${RED}✖ No se pudo crear un temporal junto a ${f}.${NC}"
         exit 1
     fi
     if ! awk -v needle="99-cloud-init-override.yaml" '
@@ -1865,13 +1888,13 @@ sys.exit(0 if isinstance(d, dict) and isinstance(d.get("runcmd"), list) else 1)'
     fi
     if [ -n "$fallo" ]; then
         rm -f "$tmp"
-        echo -e "${RED}[ERROR] No se pudo quitar el override de netplan del user-data (${fallo}).${NC}"
+        echo -e "  ${RED}✖ No se pudo quitar el override de netplan del user-data (${fallo}).${NC}"
         exit 1
     fi
     # cat > conserva permisos y propietario del original (0600)
     cat "$tmp" > "$f"
     rm -f "$tmp"
-    echo -e "${GREEN}[OK] Quitado del user-data el override de netplan con la IP del despliegue.${NC}"
+    echo -e "  ${GREEN}✔ Quitado del user-data el override de netplan con la IP del despliegue.${NC}"
 }
 
 change_vm_ip() {
@@ -1884,18 +1907,18 @@ change_vm_ip() {
     trap - INT TERM ERR EXIT
 
     local id="$1"
-    [ -z "$id" ] && { echo -e "${RED}[ERROR] Falta el VMID. Uso: $0 --cambiar-ip <VMID>${NC}"; exit 1; }
-    [[ "$id" =~ ^[0-9]+$ ]] || { echo -e "${RED}[ERROR] VMID invalido: ${id}${NC}"; exit 1; }
-    qm config "$id" &>/dev/null || { echo -e "${RED}[ERROR] La VM ${id} no existe en este nodo.${NC}"; exit 1; }
+    [ -z "$id" ] && { echo -e "  ${RED}✖ Falta el VMID. Uso: $0 --cambiar-ip <VMID>${NC}"; exit 1; }
+    [[ "$id" =~ ^[0-9]+$ ]] || { echo -e "  ${RED}✖ VMID invalido: ${id}${NC}"; exit 1; }
+    qm config "$id" &>/dev/null || { echo -e "  ${RED}✖ La VM ${id} no existe en este nodo.${NC}"; exit 1; }
 
     local conf vmname
     conf=$(qm config "$id")
     vmname=$(awk -F': ' '/^name:/{print $2}' <<< "$conf")
-    echo -e "\n${BLUE}==> Cambiar red de la VM ${id} (${vmname})${NC}"
+    seccion "Cambiar red de la VM ${id} (${vmname})"
 
     # El snippet hace match por MAC: si no es la del net0, netplan no aplica nada.
     VM_MAC=$(grep -oP '^net0:.*?virtio=\K[0-9A-Fa-f:]{17}' <<< "$conf" || true)
-    [ -z "$VM_MAC" ] && { echo -e "${RED}[ERROR] No se pudo leer la MAC de net0.${NC}"; exit 1; }
+    [ -z "$VM_MAC" ] && { echo -e "  ${RED}✖ No se pudo leer la MAC de net0.${NC}"; exit 1; }
 
     # La VM puede estar en cualquiera de los dos modos: con snippet de red
     # (manda el .yaml) o sin el (manda ipconfig0). Se detecta, y segun lo que
@@ -1941,20 +1964,20 @@ change_vm_ip() {
 
     # ---- nueva IPv4 ----
     while true; do
-        read -r -p "Nueva IPv4 (formato IP/CIDR, ej. 192.0.2.10/24): " NEW_IP
+        read -r -p "$(preg "Nueva IPv4 (formato IP/CIDR, ej. 192.0.2.10/24)")" NEW_IP
         IPV4_VAL="${NEW_IP%%/*}"; IPV4_CIDR="${NEW_IP##*/}"
         if [ "$NEW_IP" = "$IPV4_VAL" ]; then
-            echo -e "${RED}[ERROR] Falta el prefijo (/24, /32...).${NC}"; continue
+            echo -e "  ${RED}✖ Falta el prefijo (/24, /32...).${NC}"; continue
         fi
         valid_ipv4 "$IPV4_VAL" && valid_cidr "$IPV4_CIDR" && break
-        echo -e "${RED}[ERROR] IP o prefijo invalidos.${NC}"
+        echo -e "  ${RED}✖ IP o prefijo invalidos.${NC}"
     done
     while true; do
-        read -r -p "Gateway IPv4: " GW_IPV4
+        read -r -p "$(preg "Gateway IPv4")" GW_IPV4
         valid_ipv4 "$GW_IPV4" && break
-        echo -e "${RED}[ERROR] Gateway invalido.${NC}"
+        echo -e "  ${RED}✖ Gateway invalido.${NC}"
     done
-    [ "$IPV4_CIDR" -eq 32 ] && echo -e "${YELLOW}[AVISO] /32: se activara on-link para el gateway.${NC}"
+    [ "$IPV4_CIDR" -eq 32 ] && echo -e "  ${YELLOW}⚠ /32: se activara on-link para el gateway.${NC}"
 
     # ---- IPv6 opcional ----
     # A1: se valida igual que en el despliegue. Una IPv6 con un typo hace que
@@ -1962,19 +1985,19 @@ change_vm_ip() {
     # apaga y enciende, dejaria sin acceso una VM que funcionaba.
     IPV6_CONFIGURED=false; IPV6_VAL=""; GW_IPV6=""
     while true; do
-        read -r -p "IPv6 (Enter para omitir, ej. 2001:db8::10/64): " NEW_IP6
+        read -r -p "$(preg "IPv6 (Enter para omitir, ej. 2001:db8::10/64)")" NEW_IP6
         [ -z "$NEW_IP6" ] && break
         if valid_ipv6_cidr "$NEW_IP6"; then
             IPV6_VAL="$NEW_IP6"; IPV6_CONFIGURED=true
             while true; do
-                read -r -p "Gateway IPv6 (Enter para omitir): " GW_IPV6
+                read -r -p "$(preg "Gateway IPv6 (Enter para omitir)")" GW_IPV6
                 [ -z "$GW_IPV6" ] && break
                 valid_ipv6_addr "$GW_IPV6" && break
-                echo -e "${RED}[ERROR] Gateway IPv6 invalido.${NC}"
+                echo -e "  ${RED}✖ Gateway IPv6 invalido.${NC}"
             done
             break
         fi
-        echo -e "${RED}[ERROR] IPv6 invalida. Formato: direccion/prefijo (ej. 2001:db8::10/64).${NC}"
+        echo -e "  ${RED}✖ IPv6 invalida. Formato: direccion/prefijo (ej. 2001:db8::10/64).${NC}"
     done
 
     # ---- DNS: se conserva el de la VM ----
@@ -1985,18 +2008,18 @@ change_vm_ip() {
     if [ -z "$DNS_SERVERS" ] && [ -f "$NETWORK_YAML_FILE" ]; then
         DNS_SERVERS=$(awk '/nameservers:/{f=1;next} f&&/^ *addresses:/{next} f&&/^ *- /{gsub(/[- ]/,"");printf "%s ",$0;next} f&&NF{exit}' "$NETWORK_YAML_FILE" || true)
         DNS_SERVERS="${DNS_SERVERS% }"
-        [ -n "$DNS_SERVERS" ] && echo -e "  ${CYAN}[INFO] DNS tomado del snippet: ${DNS_SERVERS}${NC}"
+        [ -n "$DNS_SERVERS" ] && echo -e "  ${CYAN}ℹ DNS tomado del snippet: ${DNS_SERVERS}${NC}"
     fi
     [ -z "$DNS_SERVERS" ] && DNS_SERVERS="8.8.8.8 1.1.1.1"
 
-    echo -e "\n${YELLOW}==> Se aplicara a la VM ${id}: ${IPV4_VAL}/${IPV4_CIDR} gw ${GW_IPV4}${NC}"
+    echo -e "\n  ${YELLOW}▸ Se aplicara a la VM ${id}: ${IPV4_VAL}/${IPV4_CIDR} gw ${GW_IPV4}${NC}"
     echo -e "${YELLOW}    Implica APAGAR y ENCENDER la VM (no vale reboot).${NC}"
     # Cambiar la IP cambia el instance-id: cloud-init corre otra vez TODO el user-data.
     echo -e "${YELLOW}    La VM se re-aprovisiona con cloud-init: la contraseña de root vuelve a la del despliegue y se repite el apt upgrade (puede reiniciar sola).${NC}"
     if [ -n "$USERDATA_FILE" ] && ! grep -q 'ssh_deletekeys: false' "$USERDATA_FILE"; then
         echo -e "${YELLOW}    VM creada antes de la v8.8: sus claves de host SSH cambiaran (borra la entrada vieja de known_hosts).${NC}"
     fi
-    read -r -p "Confirmas? (s/N): " OK
+    read -r -p "$(preg "¿Confirmas?" "s/N")" OK
     # M3: el resto del script acepta si/yes; aqui solo valia una "s" suelta y
     # quien escribia "si" cancelaba sin querer.
     [[ "${OK,,}" =~ ^(s|si|sí|y|yes)$ ]] || { echo "Cancelado."; trap - EXIT; exit 0; }
@@ -2006,7 +2029,7 @@ change_vm_ip() {
     tar czf "$CHIP_BACKUP" $([ -f "$NETWORK_YAML_FILE" ] && echo "$NETWORK_YAML_FILE") \
         $([ -f "$USERDATA_FILE" ] && echo "$USERDATA_FILE") \
         "/etc/pve/qemu-server/${id}.conf" 2>/dev/null || true
-    echo -e "${GREEN}[OK] Respaldo: ${CHIP_BACKUP}${NC}"
+    echo -e "  ${GREEN}✔ Respaldo: ${CHIP_BACKUP}${NC}"
     trap change_ip_rollback EXIT
 
     # 0) el user-data de Ubuntu escribe un override de netplan con la IP del
@@ -2028,14 +2051,14 @@ change_vm_ip() {
         [ -n "$CIC_NEW" ] && CIC_NEW="${CIC_NEW},"
         CIC_NEW="${CIC_NEW}network=${snipstore}:snippets/network-data-${id}.yaml"
         if [ "$HAD_SNIPPET" = false ]; then
-            echo -e "${YELLOW}[AVISO] La nueva config exige snippet de red, asi que a partir de${NC}"
+            echo -e "  ${YELLOW}⚠ La nueva config exige snippet de red, asi que a partir de${NC}"
             echo -e "${YELLOW}        ahora la pestana Cloud-Init del panel dejara de aplicar la IP.${NC}"
         fi
     else
         rm -f "$NETWORK_YAML_FILE"
         NETWORK_YAML_FILE=""
         if [ "$HAD_SNIPPET" = true ]; then
-            echo -e "${GREEN}[OK] La nueva config no necesita snippet: se retira, y la pestana${NC}"
+            echo -e "  ${GREEN}✔ La nueva config no necesita snippet: se retira, y la pestana${NC}"
             echo -e "${GREEN}     Cloud-Init del panel vuelve a funcionar en esta VM.${NC}"
         fi
     fi
@@ -2065,16 +2088,16 @@ change_vm_ip() {
     # 4) forzar el reaprovisionamiento dentro del invitado: sin esto cloud-init
     #    ve el mismo estado y NO reescribe /etc/netplan/50-cloud-init.yaml
     if qm status "$id" 2>/dev/null | grep -q running; then
-        echo -e "${BLUE}==> Limpiando estado de cloud-init dentro de la VM...${NC}"
+        echo -e "  ${BLUE}▸ Limpiando estado de cloud-init dentro de la VM...${NC}"
         # el rm borra el override viejo que ya existe en el disco de la VM (el
         # user-data ya no lo reescribe, pero el fichero seguiria aplicandose)
         if ! qm guest exec "$id" --timeout 60 -- /bin/sh -c 'rm -f /etc/netplan/99-cloud-init-override.yaml; cloud-init clean --logs' >/dev/null 2>&1; then
-            echo -e "${YELLOW}[AVISO] No se pudo ejecutar 'cloud-init clean' (agente invitado?).${NC}"
+            echo -e "  ${YELLOW}⚠ No se pudo ejecutar 'cloud-init clean' (agente invitado?).${NC}"
             if [ "$UD_HAD_OVERRIDE" = true ]; then
-                echo -e "${YELLOW}[AVISO] Si dentro existe /etc/netplan/99-cloud-init-override.yaml (VMs Ubuntu), borralo desde la consola o la IP vieja volvera.${NC}"
+                echo -e "  ${YELLOW}⚠ Si dentro existe /etc/netplan/99-cloud-init-override.yaml (VMs Ubuntu), borralo desde la consola o la IP vieja volvera.${NC}"
             fi
         fi
-        echo -e "${BLUE}==> Apagando la VM...${NC}"
+        echo -e "  ${BLUE}▸ Apagando la VM...${NC}"
         qm stop "$id" >/dev/null 2>&1 || true
         # A3: antes, agotado el bucle se seguia igual a `qm start`, que fallaba
         # con "already running" y disparaba el rollback: el usuario leia "fallo
@@ -2085,23 +2108,23 @@ change_vm_ip() {
             sleep 2
         done
         if [ "$parada" = false ]; then
-            echo -e "${YELLOW}[AVISO] La VM no se apago en 60s (guest que ignora ACPI?); forzando...${NC}"
+            echo -e "  ${YELLOW}⚠ La VM no se apago en 60s (guest que ignora ACPI?); forzando...${NC}"
             qm stop "$id" --skiplock 1 >/dev/null 2>&1 || true
             sleep 5
             if ! qm status "$id" 2>/dev/null | grep -q stopped; then
-                echo -e "${RED}[ERROR] No se pudo apagar la VM ${id}; no se toca nada mas.${NC}"
+                echo -e "  ${RED}✖ No se pudo apagar la VM ${id}; no se toca nada mas.${NC}"
                 exit 1
             fi
         fi
     elif [ "$UD_HAD_OVERRIDE" = true ]; then
-        echo -e "${YELLOW}[AVISO] La VM estaba apagada: si dentro existe /etc/netplan/99-cloud-init-override.yaml (VMs Ubuntu), borralo desde la consola o la IP vieja volvera.${NC}"
+        echo -e "  ${YELLOW}⚠ La VM estaba apagada: si dentro existe /etc/netplan/99-cloud-init-override.yaml (VMs Ubuntu), borralo desde la consola o la IP vieja volvera.${NC}"
     fi
 
-    echo -e "${BLUE}==> Arrancando la VM...${NC}"
+    echo -e "  ${BLUE}▸ Arrancando la VM...${NC}"
     qm start "$id" >/dev/null
 
     # 5) comprobar contra el invitado, que es la unica fuente fiable
-    echo -e "${BLUE}==> Verificando la IP dentro de la VM...${NC}"
+    echo -e "  ${BLUE}▸ Verificando la IP dentro de la VM...${NC}"
     local got=""
     for _ in $(seq 1 45); do
         got=$(qm guest cmd "$id" network-get-interfaces 2>/dev/null \
@@ -2113,9 +2136,9 @@ change_vm_ip() {
     SUCCESS=true
     trap - EXIT
     if [ -n "$got" ]; then
-        echo -e "\n${GREEN}[OK] La VM ${id} responde con ${IPV4_VAL}.${NC}"
+        echo -e "\n  ${GREEN}✔ La VM ${id} responde con ${IPV4_VAL}.${NC}"
     else
-        echo -e "\n${YELLOW}[AVISO] La VM arranco pero el agente aun no reporta ${IPV4_VAL}.${NC}"
+        echo -e "\n  ${YELLOW}⚠ La VM arranco pero el agente aun no reporta ${IPV4_VAL}.${NC}"
         echo -e "${YELLOW}        Comprueba con: qm guest cmd ${id} network-get-interfaces${NC}"
         echo -e "${YELLOW}        Respaldo por si hay que volver atras: ${CHIP_BACKUP}${NC}"
     fi
@@ -2127,7 +2150,7 @@ change_vm_ip() {
         sigue_vieja=$(qm guest cmd "$id" network-get-interfaces 2>/dev/null \
               | grep -o '"ip-address" : "[^"]*"' | cut -d'"' -f4 | grep -Fx "$OLD_IPV4" || true)
         if [ -n "$sigue_vieja" ]; then
-            echo -e "${YELLOW}[AVISO] La VM todavia tiene la IP vieja ${OLD_IPV4}: revisa /etc/netplan dentro de la VM.${NC}"
+            echo -e "  ${YELLOW}⚠ La VM todavia tiene la IP vieja ${OLD_IPV4}: revisa /etc/netplan dentro de la VM.${NC}"
         fi
     fi
 }
@@ -2152,7 +2175,7 @@ case "$MODE" in
         # otro operador pudo tomarlo (dos ejecuciones simultaneas proponen el mismo
         # nextid). Con SNIPPETS_OURS=false y VM_CREATED=false el rollback no borra nada.
         if vmid_exists "$VMID"; then
-            echo -e "${RED}[ERROR] El ID $VMID lo ha ocupado otra VM mientras respondías; no se toca nada. Vuelve a ejecutar.${NC}"
+            echo -e "  ${RED}✖ El ID $VMID lo ha ocupado otra VM mientras respondías; no se toca nada. Vuelve a ejecutar.${NC}"
             exit 1
         fi
         SNIPPETS_OURS=true
